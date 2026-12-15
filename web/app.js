@@ -269,6 +269,7 @@ async function refreshData() {
   const status = $("#refreshStatus");
   button.disabled = true;
   status.hidden = false;
+  status.classList.remove("partial");
   status.textContent = "正在后台静默采集…";
   const extras = [...document.querySelectorAll('#refreshDialog input[type="checkbox"]:checked')].map((item) => item.value);
   $("#refreshDialog").close();
@@ -295,6 +296,7 @@ async function refreshData() {
         $("#confirmLoginButton").hidden = true;
         if (current.state === "complete") {
           await loadData();
+          status.classList.toggle("partial", !!current.partial);
           $("#accountGate").hidden = true;
         }
         else showFailureNotice(current.message);
@@ -324,8 +326,9 @@ async function pollAccountWorkflow(showGate = true) {
       confirmButton.hidden = true;
       await loadData();
       $("#accountGate").hidden = true;
-      dashboardStatus.textContent = "新任务已加入，列表已更新";
-      setTimeout(() => { dashboardStatus.hidden = true; }, 3000);
+      dashboardStatus.hidden = false;
+      dashboardStatus.classList.toggle("partial", !!current.partial);
+      if (!current.partial) setTimeout(() => { dashboardStatus.hidden = true; }, 3000);
     } else if (current.state === "error") {
       clearInterval(timer);
       dashboardStatus.textContent = current.message || "后台刷新失败，当前仍显示历史数据";
@@ -356,6 +359,7 @@ async function selectAccount(id) {
   });
   if (!response.ok) throw new Error("无法选择账号");
   await loadData();
+  $("#refreshStatus").hidden = true;
   $("#accountGate").hidden = true;
 }
 
@@ -477,6 +481,7 @@ async function chooseMaterials() {
   const dialog = $("#materialsDialog");
   button.disabled = true;
   status.hidden = false;
+  status.classList.remove("partial");
   status.textContent = "正在扫描课程资料…";
   $("#materialsControls").hidden = true;
   $("#materialsList").innerHTML = "";

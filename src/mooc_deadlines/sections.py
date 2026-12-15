@@ -40,8 +40,10 @@ def _plain_text(value: Any) -> str:
 
 
 def _items(payload: Any, collection: str) -> list[dict[str, Any]]:
-    value = payload.get(collection, []) if isinstance(payload, dict) else []
-    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+    value = payload.get(collection) if isinstance(payload, dict) else None
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError("课程栏目格式异常")
+    return value
 
 
 def _normalize_item(
@@ -111,13 +113,12 @@ def extract_course_sections(
                     report.append(entry)
                 continue
             try:
-                payload = response.json()
+                raw_items = _items(response.json(), collection)
             except (Error, ValueError, json.JSONDecodeError):
                 entry.update(ok=False, error="invalid-json")
                 if report is not None:
                     report.append(entry)
                 continue
-            raw_items = _items(payload, collection)
             entry["items"] = len(raw_items)
             if report is not None:
                 report.append(entry)

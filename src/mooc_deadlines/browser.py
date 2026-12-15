@@ -147,7 +147,7 @@ class ResponseCollector:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.items: list[dict[str, Any]] = []
-        self._seen: set[str] = set()
+        self._seen: set[tuple[str, str | None]] = set()
 
     def handle(self, response: Response) -> None:
         url_lower = response.url.lower()
@@ -164,9 +164,10 @@ class ResponseCollector:
 
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         digest = hashlib.sha256((response.url + serialized).encode("utf-8")).hexdigest()[:12]
-        if digest in self._seen:
+        identity = (digest, response.request.post_data)
+        if identity in self._seen:
             return
-        self._seen.add(digest)
+        self._seen.add(identity)
 
         filename = f"response-{len(self.items) + 1:03d}-{digest}.json"
         (self.output_dir / filename).write_text(
@@ -244,12 +245,20 @@ def _write_course_summary(collector: ResponseCollector, output_dir: Path) -> int
     return len(courses)
 
 
+def _response_term(item: dict[str, Any]) -> str | None:
+    if "courseBean.getLastLearnedMocTermDto" not in item["url"] or not 200 <= item["status"] < 300:
+        return None
+    return (parse_qs(item.get("post_data") or "").get("termId") or [None])[0]
+
+
 def _write_deadline_summary(
-    collector: ResponseCollector, courses: list[dict[str, Any]], output_dir: Path
+    collector: ResponseCollector, courses: list[dict[str, Any]], output_dir: Path,
+    *,
+    require_complete: bool = False,
 ) -> int:
     courses_by_term = {str(course["term_id"]): course for course in courses}
     deadlines: list[dict[str, Any]] = []
-    seen: set[tuple[int | None, int]] = set()
+    seen: set[tuple[str, str, int | None, int]] = set()
     type_keys = {"quizs": "quiz", "homeworks": "assignment", "exams": "exam"}
 
     def walk(
@@ -262,7 +271,7 @@ def _write_deadline_summary(
             deadline = value.get("deadline")
             if isinstance(deadline, int) and deadline > 0:
                 task_id = value.get("id")
-                unique_key = (task_id, deadline)
+                unique_key = (str(course["term_id"]), task_type, task_id, deadline)
                 if unique_key not in seen:
                     seen.add(unique_key)
                     used_try_count = value.get("usedTryCount")
@@ -296,16 +305,20 @@ def _write_deadline_summary(
             for child in value:
                 walk(child, course, task_type, parent)
 
+    received = set()
     for item in collector.items:
-        if "courseBean.getLastLearnedMocTermDto" not in item["url"]:
-            continue
-        form = parse_qs(item.get("post_data") or "")
-        term_id = (form.get("termId") or [None])[0]
-        course = courses_by_term.get(str(term_id))
-        if course is None:
+        term_id = _response_term(item)
+        if term_id not in courses_by_term:
             continue
         payload = json.loads((collector.output_dir / item["file"]).read_text(encoding="utf-8"))
-        walk(payload.get("result", {}).get("mocTermDto", {}), course)
+        result = payload.get("result") if isinstance(payload, dict) else None
+        term = result.get("mocTermDto") if isinstance(result, dict) else None
+        if isinstance(term, dict) and term:
+            received.add(term_id)
+            walk(term, courses_by_term[term_id])
+
+    if require_complete and received != courses_by_term.keys():
+        raise RuntimeError("部分课程未返回有效任务数据，未更新 MOOC 缓存")
 
     deadlines.sort(key=lambda item: item["due_at"] or "")
     (output_dir / "deadlines.json").write_text(
@@ -483,6 +496,8 @@ def probe_deadlines(
     profile_dir: Path = DEFAULT_PROFILE_DIR,
     output_root: Path = Path("artifacts"),
     diagnostics_enabled: bool = True,
+    *,
+    require_complete: bool = False,
 ) -> Path:
     """逐门打开在学课程并采集任务与截止时间候选接口。"""
     if not (profile_dir / LOGIN_MARKER).exists():
@@ -529,13 +544,10 @@ def probe_deadlines(
                 )
                 page.close()
 
-        expected_responses = len(opened_pages)
+        expected_terms = {str(course["term_id"]) for _, course, _ in opened_pages}
         deadline = time.monotonic() + (15 if diagnostics_enabled else 10)
         while time.monotonic() < deadline:
-            captured = sum(
-                "courseBean.getLastLearnedMocTermDto" in item["url"] for item in collector.items
-            )
-            if captured >= expected_responses:
+            if expected_terms.issubset({_response_term(item) for item in collector.items}):
                 break
             if opened_pages:
                 opened_pages[0][2].wait_for_timeout(250)
@@ -564,7 +576,10 @@ def probe_deadlines(
                 page.close()
 
         collector.write_manifest()
-        deadline_count = _write_deadline_summary(collector, active_courses, output_dir)
+        context.close()
+        deadline_count = _write_deadline_summary(
+            collector, active_courses, output_dir, require_complete=require_complete
+        )
         if diagnostics_enabled:
             (output_dir / "pages.json").write_text(
                 json.dumps(pages_info, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -572,7 +587,6 @@ def probe_deadlines(
             (output_dir / "diagnostics.json").write_text(
                 json.dumps(diagnostics.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
             )
-        context.close()
 
     print(
         f"DDL 探测完成，共分析 {len(active_courses)} 门在学课程、"

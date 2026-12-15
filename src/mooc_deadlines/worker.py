@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from playwright.sync_api import Error, sync_playwright
@@ -21,6 +22,7 @@ from .paths import project_root
 from .sections import SECTION_ENDPOINTS, extract_course_sections
 from .secure_profile import open_secure_profile
 from .security import MasterPassword
+from .snapshots import Rows, load_snapshot, publish, read_rows
 from .yanhe import ECLASS_API, YANHE_WORKBENCH_URL
 from .yanhe import discover_courses as discover_yanhe_courses
 from .yanhe import extract_announcements as extract_yanhe_announcements
@@ -70,8 +72,18 @@ def friendly_error(exc: Exception) -> str:
     return text.split("Call log:", maxsplit=1)[0].strip()
 
 
+def _keep_failed(previous: Rows, fresh: Rows, report: Rows, field: str | None = None) -> Rows:
+    """An empty successful response clears its scope; a failure does not."""
+
+    def scope(row: dict[str, Any]) -> tuple:
+        return row.get("course_id"), row.get(field) if field else None
+
+    failed = {scope(item) for item in report if not item["ok"]}
+    return fresh + [row for row in previous if scope(row) in failed]
+
+
 def _read_yanhe(
-    profile_dir: Any, artifacts_dir: Any, extras: set[str]
+    profile_dir: Path, artifacts_dir: Path, extras: set[str]
 ) -> tuple[int, int, int, int, int, int]:
     """Read Yanhe data, opening the correct login pages only when required."""
     with sync_playwright() as playwright:
@@ -107,6 +119,8 @@ def _read_yanhe(
                     raise PermissionError("智园课堂认证未通过，请确认登录完成后重试")
                 report = []
                 deadlines = extract_yanhe_deadlines(context, active_courses, report)
+                if not report or not any(item["ok"] for item in report):
+                    raise RuntimeError("智园课堂任务接口均未返回有效数据")
 
             announcement_report: list[dict[str, Any]] = []
             announcements = None
@@ -124,14 +138,29 @@ def _read_yanhe(
             save_yanhe_snapshot(
                 courses,
                 deadlines,
-                artifacts_dir,
+                artifacts_dir / "yanhe",
                 announcements,
                 report + announcement_report + section_report,
                 course_content,
             )
-            failed = sum(
-                not item["ok"] for item in report + announcement_report + section_report
+            previous = load_snapshot(artifacts_dir, "yanhe")
+            merged_tasks = _keep_failed(previous.deadlines, deadlines, report, "task_type")
+            merged_announcements = previous.announcements
+            if announcements is not None:
+                merged_announcements = _keep_failed(
+                    previous.announcements, announcements, announcement_report
+                )
+            # Keep unchecked sections, even when another section was refreshed.
+            refreshed = {(r["course_id"], r["category"]) for r in section_report if r["ok"]}
+            merged_content = (course_content or []) + [
+                row
+                for row in previous.course_content
+                if (row.get("course_id"), row.get("category")) not in refreshed
+            ]
+            publish(
+                artifacts_dir, "yanhe", courses, merged_tasks, merged_announcements, merged_content
             )
+            failed = sum(not item["ok"] for item in report + announcement_report + section_report)
             return (
                 len(courses),
                 len(active_courses),
@@ -147,84 +176,86 @@ def _read_yanhe(
                 pass
 
 
-def run(
-    account_id: str, force_login: bool = False, extras: set[str] | None = None
-) -> None:
-    security = MasterPassword(PROJECT_ROOT / ".data")
-    master_key = None
-    if security.configured:
-        encoded_session_key = os.environ.pop("DDL_RADAR_SESSION_KEY", None)
-        if encoded_session_key:
-            master_key = security.unlock_with_key(base64.b64decode(encoded_session_key))
-        elif security.unlock_from_cache():
-            master_key = security.key
-        else:
-            write_status("error", "软件加密密码已过期，请重新打开程序解锁")
-            return
-    store = AccountStore(PROJECT_ROOT, master_key)
-    try:
-        account = store.get(account_id)
-        artifacts_dir = store.artifacts_path(account)
-        messages: list[str] = []
-        with open_secure_profile(store.profile_path(account), master_key) as profile_dir:
-            _run_sources(
-                account, profile_dir, artifacts_dir, messages, force_login, extras or set()
-            )
+def _read_mooc(profile_dir: Path, artifacts_dir: Path, force_login: bool) -> int:
+    if not force_login:
+        write_status("validating", "正在验证中国大学 MOOC 登录状态…")
+    if force_login or not validate_login(profile_dir):
+        prompt = (
+            "请在 Edge 中完成中国大学 MOOC 登录"
+            if force_login
+            else "请在 Edge 中重新登录中国大学 MOOC"
+        )
+        if not login_until_authenticated(
+            profile_dir, lambda: wait_for_login_confirmation("mooc", prompt)
+        ):
+            raise PermissionError("登录未通过，请确认登录完成后重试")
 
-        write_status("complete", "数据已更新：" + "；".join(messages))
+    write_status("running", "正在读取中国大学 MOOC 课程…")
+    output = artifacts_dir / "mooc"
+    discovery = discover_courses(profile_dir=profile_dir, output_root=output, diagnostics=False)
+    courses_file = discovery / "courses.json"
+    courses = read_rows(courses_file) if courses_file.is_file() else []
+    if not courses:
+        raise RuntimeError("未读取到课程，请重新登录")
+    write_status("running", "正在提取中国大学 MOOC 作业和测验…")
+    probe = probe_deadlines(
+        courses_file=courses_file,
+        profile_dir=profile_dir,
+        output_root=output,
+        diagnostics_enabled=False,
+        require_complete=True,
+    )
+    publish(artifacts_dir, "mooc", courses, read_rows(probe / "deadlines.json"))
+    return len(courses)
+
+
+def _master_key() -> bytes | None:
+    security = MasterPassword(PROJECT_ROOT / ".data")
+    if not security.configured:
+        return None
+    encoded = os.environ.pop("DDL_RADAR_SESSION_KEY", None)
+    if encoded:
+        return security.unlock_with_key(base64.b64decode(encoded))
+    if security.unlock_from_cache():
+        return security.key
+    raise PermissionError("软件加密密码已过期，请重新打开程序解锁")
+
+
+def run(account_id: str, force_login: bool = False, extras: set[str] | None = None) -> None:
+    try:
+        master_key = _master_key()
+        store = AccountStore(PROJECT_ROOT, master_key)
+        account = store.get(account_id)
+        root = store.artifacts_path(account)
+        with open_secure_profile(store.profile_path(account), master_key) as profile_dir:
+            messages, failures = _run_sources(
+                account.sources, profile_dir, root, force_login, extras or set()
+            )
     except Exception as exc:  # noqa: BLE001 - 独立进程必须把错误写回前端
         write_status("error", friendly_error(exc))
+        return
+
+    if not messages:
+        write_status("error", "；".join(failures) or "没有可更新的平台")
+    elif failures:
+        write_status("complete", "部分更新：" + "；".join(messages + failures), partial=True)
+    else:
+        write_status("complete", "数据已更新：" + "；".join(messages))
 
 
 def _run_sources(
-    account: Any,
-    profile_dir: Any,
-    artifacts_dir: Any,
-    messages: list[str],
-    force_login: bool,
-    extras: set[str],
-) -> None:
-    if "mooc" in account.sources:
-        if force_login:
-            if not login_until_authenticated(
-                profile_dir,
-                lambda: wait_for_login_confirmation(
-                    "mooc", "请在 Edge 中完成中国大学 MOOC 登录"
-                ),
-            ):
-                write_status("error", "中国大学 MOOC 登录未通过，请确认登录完成后重试")
-                return
-        else:
-            write_status("validating", "正在验证中国大学 MOOC 登录状态…")
-            if not validate_login(profile_dir) and not login_until_authenticated(
-                profile_dir,
-                lambda: wait_for_login_confirmation(
-                    "mooc", "请在 Edge 中重新登录中国大学 MOOC"
-                ),
-            ):
-                write_status("error", "中国大学 MOOC 登录未通过，请确认登录完成后重试")
-                return
+    sources: list[str], profile_dir: Path, artifacts_dir: Path, force_login: bool, extras: set[str]
+) -> tuple[list[str], list[str]]:
+    messages: list[str] = []
+    failures: list[str] = []
+    if "mooc" in sources:
+        try:
+            count = _read_mooc(profile_dir, artifacts_dir, force_login)
+            messages.append(f"MOOC {count} 门课程")
+        except Exception as exc:  # noqa: BLE001 - 平台失败不应中断其他平台
+            failures.append("中国大学 MOOC 更新失败：" + friendly_error(exc))
 
-        write_status("running", "正在读取中国大学 MOOC 课程…")
-        discovery_dir = discover_courses(
-            profile_dir=profile_dir, output_root=artifacts_dir, diagnostics=False
-        )
-        courses: list[dict[str, Any]] = json.loads(
-            (discovery_dir / "courses.json").read_text(encoding="utf-8")
-        )
-        if not courses:
-            write_status("error", "中国大学 MOOC 未读取到课程，请重新登录")
-            return
-        write_status("running", "正在提取中国大学 MOOC 作业和测验…")
-        probe_deadlines(
-            courses_file=discovery_dir / "courses.json",
-            profile_dir=profile_dir,
-            output_root=artifacts_dir,
-            diagnostics_enabled=False,
-        )
-        messages.append(f"MOOC {len(courses)} 门课程")
-
-    if "yanhe" in account.sources:
+    if "yanhe" in sources:
         write_status("running", "正在读取延河课堂课程和待办…")
         try:
             (
@@ -244,10 +275,11 @@ def _run_sources(
             if extras & SECTION_ENDPOINTS:
                 message += f"、{content_count} 项课程内容"
             if failed_count:
-                message += f"，{failed_count} 个课程接口无权限"
+                failures.append(f"延河课堂 {failed_count} 个接口读取失败")
             messages.append(message)
-        except PermissionError as exc:
-            messages.append(str(exc))
+        except Exception as exc:  # noqa: BLE001 - 保留其他平台成功的结果
+            failures.append("延河课堂更新失败：" + friendly_error(exc))
+    return messages, failures
 
 
 def main() -> None:
