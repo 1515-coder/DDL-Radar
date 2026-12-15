@@ -5,8 +5,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.ContentValues;
 import android.graphics.Color;
@@ -84,14 +82,152 @@ public final class MainActivity extends Activity {
     private static final String MOOC_CHECK = "https://www.icourse163.org/home.htm#/home/course";
     private static final String MOOC_LOGIN = MOOC_CHECK;
     private static final String YANHE_LOGIN = "https://aita.yanhekt.cn/workbenchAi?tenant_code=21";
-    private static final String YANHE_CHECK = "https://aita.yanhekt.cn/personal/courseapi/"
-            + "vlabpassportapi/v1/account-profile/course?nowpage=1&per-page=1";
+    private static final String YANHE_CHECK = RadarSync.YANHE_CHECK;
     private static final String ZHIYUAN_LOGIN = "https://zy-eclass.bit.edu.cn/";
     private static final String ZHIYUAN_CHECK =
             "https://zy-eclass.bit.edu.cn/api/todos?no-intercept=true";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Set<String> requestTrace = new LinkedHashSet<>();
+    private javax.crypto.SecretKey loginKey;
+    private boolean checkingPassword;
+    private String legacyProofKey() { return "account_password_" + accountId(activeAccount); }
+    private SharedPreferences profile() { return getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE); }
+    private boolean protectedMode() { return vault.locked() || profile().contains(legacyProofKey()); }
+
+    private void refreshPassword() {
+        boolean locked = protectedMode();
+        ((Button)findViewById(R.id.passwordButton)).setText(locked ? "管理同步密码" : "设置同步密码");
+        ((TextView)findViewById(R.id.passwordHelp)).setText(locked
+                ? "同步、认证和下载需输入密码。自动更新已暂停，历史任务可直接查看。"
+                : "开启后，每次同步、认证和下载都需要密码。历史任务仍可直接查看。");
+        autoSyncCheck.setEnabled(!locked);
+        autoSyncCheck.setChecked(!locked && profile().getBoolean("auto_sync",true));
+    }
+
+    private void tip(String message) {
+        Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+    }
+
+    private EditText passwordField(String hint) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT |
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setSaveEnabled(false);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        return input;
+    }
+
+    private void managePassword() {
+        if (checkingPassword) { tip("正在处理密码，请稍候"); return; }
+        if (!protectedMode()) { passwordDialog("设置同步密码",1,null); return; }
+        new AlertDialog.Builder(this).setTitle("管理同步密码")
+                .setItems(new String[]{"修改密码","取消密码","忘记密码"},(d,i) -> {
+                    if (i == 2) {
+                        new AlertDialog.Builder(this).setTitle("清除登录状态并重置密码？")
+                            .setMessage("需要重新登录所有平台。历史任务、手动截止时间和备注会保留。")
+                            .setNegativeButton("返回",null)
+                            .setPositiveButton("清除并重置",(dialog,w) -> processPassword(3,null,null,null)).show();
+                    } else passwordDialog(i==0 ? "修改同步密码" : "取消同步密码",i+1,null);
+                }).show();
+    }
+
+    void authorize(String title, java.util.function.Consumer<javax.crypto.SecretKey> action) {
+        if (checkingPassword || cookieRestoreInProgress) { tip("正在处理登录状态，请稍候"); return; }
+        if (!protectedMode()) action.accept(null);
+        else passwordDialog(title,0,action);
+    }
+
+    private void passwordDialog(String title, int mode, java.util.function.Consumer<javax.crypto.SecretKey> action) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int padding = (int)(22 * getResources().getDisplayMetrics().density);
+        box.setPadding(padding,0,padding,0);
+        EditText old = passwordField(vault.locked() ? "当前同步密码" : "原账户密码（首次验证后迁移）");
+        EditText next = passwordField("新同步密码");
+        EditText confirm = passwordField("再次输入新密码");
+        if (protectedMode()) box.addView(old);
+        if (mode == 1) { box.addView(next); box.addView(confirm); }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title).setView(box)
+                .setPositiveButton("确认",null).setNegativeButton("取消",null).create();
+        dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (protectedMode() && old.length()==0) { old.setError("请输入密码"); return; }
+            if (mode==1 && (next.length()==0 || !TextUtils.equals(next.getText(),confirm.getText()))) {
+                confirm.setError("请两次输入相同的非空密码"); return;
+            }
+            char[] before = new char[old.length()], after = mode==1 ? new char[next.length()] : null;
+            old.getText().getChars(0,before.length,before,0);
+            if (after!=null) next.getText().getChars(0,after.length,after,0);
+            old.setText(""); next.setText(""); confirm.setText("");
+            dialog.dismiss();
+            processPassword(mode,before,after,action);
+        });
+    }
+
+    // 0 authorize one operation, 1 set/change, 2 disable, 3 destructive credential reset.
+    private void processPassword(int mode, char[] before, char[] after,
+                                 java.util.function.Consumer<javax.crypto.SecretKey> action) {
+        if (checkingPassword || cookieRestoreInProgress || currentPlatform != null || authenticationSaveInProgress
+                || (syncFuture != null && !syncFuture.isDone())) { tip("请等当前操作结束"); return; }
+        checkingPassword = true;
+        executor.execute(() -> {
+            try {
+                javax.crypto.SecretKey key = null;
+                boolean migrate = !vault.locked() && profile().contains(legacyProofKey());
+                if (mode != 3) {
+                    if (vault.locked()) key = vault.unlock(before);
+                    else if (migrate && !passwordProof(activeAccount,new String(before))
+                            .equals(profile().getString(legacyProofKey(),""))) throw new SecurityException();
+                }
+                if (mode!=0 || migrate) {
+                    key = vault.rotate(key,mode==0 ? before : after,mode==3);
+                    if (!profile().edit().remove(legacyProofKey()).commit()) throw new IllegalStateException();
+                }
+                javax.crypto.SecretKey authorized = key;
+                runOnUiThread(() -> {
+                    checkingPassword = false;
+                    if (isDestroyed() || isFinishing()) return;
+                    refreshPassword();
+                    if (mode==0) action.accept(authorized);
+                    else {
+                        if (mode==3) {
+                            for (Platform p : Platform.values()) forgetDay(key(p));
+                            updatePlatformLabels();
+                        }
+                        clearBrowserSessions();
+                        tip(mode==3 ? "登录状态已清除，历史任务已保留" : mode==1 ? "同步密码已保存" : "已取消同步密码");
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    checkingPassword = false;
+                    if (!isDestroyed()) tip(error instanceof SecurityException || error instanceof javax.crypto.BadPaddingException
+                            ? "密码不正确或凭据已损坏，操作已取消" : "无法处理本地凭据，请稍后重试");
+                });
+            } finally {
+                if (before!=null) java.util.Arrays.fill(before,'\0');
+                if (after!=null) java.util.Arrays.fill(after,'\0');
+            }
+        });
+    }
+
+    private void clearBrowserSessions() {
+        moocCsrfKey = null;
+        webView.clearCache(true);
+        webView.clearHistory();
+        android.webkit.WebStorage storage = android.webkit.WebStorage.getInstance();
+        for (String host : new String[]{"www.icourse163.org","aita.yanhekt.cn","zy-cdc.bit.edu.cn",
+                "zy-eclass.bit.edu.cn","sso.bit.edu.cn"}) storage.deleteOrigin("https://" + host);
+        CookieManager manager = CookieManager.getInstance();
+        cookieRestoreInProgress = true;
+        manager.removeAllCookies(removed -> {
+            manager.flush();
+            cookieRestoreInProgress = false;
+        });
+    }
     private WebView webView;
     private TextView statusText;
     private Button confirmButton;
@@ -107,7 +243,7 @@ public final class MainActivity extends Activity {
     private EditText nameInput;
     private CheckBox moocCheck;
     private CheckBox yanheCheck;
-    private CheckBox zhiyuanCheck;
+    private long lastManualStart = -15000;
     private CheckBox autoSyncCheck;
     private CheckBox deadlineReminderCheck;
     private EditText accountNameInput;
@@ -122,10 +258,19 @@ public final class MainActivity extends Activity {
     private EditText profilePasswordInput;
     private View edgeHandle;
     private ProgressBar syncProgress;
+    private TextView syncStage;
+    private volatile int syncGeneration;
+
+    private void clearSyncProgress() {
+        syncGeneration++;
+        syncButton.setEnabled(true);
+        syncProgress.setVisibility(View.GONE);
+        syncStage.setVisibility(View.GONE);
+    }
     private TextView drawerAccountSummary;
     private LinearLayout accountList;
     private TextView currentAccountText;
-    private String activeAccount = "default";
+    private volatile String activeAccount = "default";
     private float gestureDownX;
     private float gestureDownY;
     private boolean drawerGestureCandidate;
@@ -138,7 +283,7 @@ public final class MainActivity extends Activity {
     private final Set<String> unverifiedSessions =
             Collections.synchronizedSet(new HashSet<>());
     private SessionVault vault;
-    private Platform currentPlatform;
+    private volatile Platform currentPlatform;
     private boolean moocCourseMode;
     private String mobileUserAgent;
     private String activeUserAgent;
@@ -146,12 +291,28 @@ public final class MainActivity extends Activity {
     private Future<?> syncFuture;
     private volatile boolean cookieRestoreInProgress;
     private volatile boolean authenticationSaveInProgress;
+    private AlertDialog authWait;
+    private boolean awaitingZhiyuanPage;
+    private boolean authFinished;
+    private volatile int authGeneration;
+    private final Runnable authSlow = () -> {
+        if (authWait != null) {
+            authWait.setMessage("连接时间较长，认证尚未完成。可以先查看页面，或返回后重试。");
+        }
+    };
+    private final Runnable pageTimeout = () -> {
+        if (awaitingZhiyuanPage) {
+            dismissAuthWait();
+            authStatusText.setText("智园加载较慢，尚未认证。请等待页面加载或返回重试。");
+        }
+    };
     private String pendingMaterialCourseId;
     private String pendingMaterialCourseName;
     private JSONArray pendingMaterialItems;
     private final Map<String, JSONObject> materialCatalog = new LinkedHashMap<>();
     private volatile boolean materialCenterMode;
     private boolean deadlineWindowShown;
+    private boolean cacheUnreadable;
     private String currentSection = "tasks";
     private static final String DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 "
@@ -160,6 +321,7 @@ public final class MainActivity extends Activity {
     private enum Platform {
         MOOC("MOOC", MOOC_LOGIN, MOOC_CHECK),
         YANHE("延河课堂", YANHE_LOGIN, YANHE_CHECK),
+        CDC("新版延河", CdcData.HOME, CdcData.COURSES),
         ZHIYUAN("智园课堂", ZHIYUAN_LOGIN, ZHIYUAN_CHECK);
 
         final String title;
@@ -182,6 +344,14 @@ public final class MainActivity extends Activity {
         statusText = findViewById(R.id.statusText);
         confirmButton = findViewById(R.id.confirmButton);
         syncButton = findViewById(R.id.syncButton);
+        SyncProbe.attach(this, syncButton, executor, () -> {
+            if (cookieRestoreInProgress || authenticationSaveInProgress
+                    || (syncFuture != null && !syncFuture.isDone())) return null;
+            String account = activeAccount;
+            int generation = authGeneration;
+            return new SyncProbe.Context(() -> savedCdc(account), lastResult, DESKTOP_USER_AGENT,
+                    () -> account.equals(activeAccount) && generation == authGeneration);
+        });
         authConfirmButton = findViewById(R.id.authConfirmButton);
         authStatusText = findViewById(R.id.authStatusText);
         authBar = findViewById(R.id.authBar);
@@ -193,8 +363,10 @@ public final class MainActivity extends Activity {
         nameInput = findViewById(R.id.nameInput);
         moocCheck = findViewById(R.id.moocCheck);
         yanheCheck = findViewById(R.id.yanheCheck);
-        zhiyuanCheck = findViewById(R.id.zhiyuanCheck);
+
         autoSyncCheck = findViewById(R.id.autoSyncCheck);
+        autoSyncCheck.setSaveEnabled(false);
+        webView.setSaveEnabled(false);
         deadlineReminderCheck = findViewById(R.id.deadlineReminderCheck);
         accountNameInput = findViewById(R.id.accountNameInput);
         accountPasswordInput = findViewById(R.id.accountPasswordInput);
@@ -210,6 +382,7 @@ public final class MainActivity extends Activity {
         profilePasswordInput = findViewById(R.id.profilePasswordInput);
         edgeHandle = findViewById(R.id.edgeHandle);
         syncProgress = findViewById(R.id.syncProgress);
+        syncStage = findViewById(R.id.syncStage);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         drawerAccountSummary = findViewById(R.id.drawerAccountSummary);
         findViewById(R.id.rootView).setOnApplyWindowInsetsListener((view, insets) -> {
@@ -219,16 +392,23 @@ public final class MainActivity extends Activity {
         });
         configureWebView();
 
-        findViewById(R.id.moocButton).setOnClickListener(view -> openLogin(Platform.MOOC));
-        findViewById(R.id.yanheButton).setOnClickListener(view -> openLogin(Platform.YANHE));
-        findViewById(R.id.zhiyuanButton).setOnClickListener(view -> openLogin(Platform.ZHIYUAN));
+        findViewById(R.id.moocButton).setOnClickListener(view -> requestLogin(Platform.MOOC));
+        findViewById(R.id.cdcButton).setOnClickListener(view -> requestLogin(Platform.CDC));
+        findViewById(R.id.cdcButton).setOnLongClickListener(view -> {
+            confirmClearPlatform(Platform.CDC);
+            return true;
+        });
+        findViewById(R.id.yanheButton).setOnClickListener(view -> requestLogin(Platform.YANHE));
+
         findViewById(R.id.homeButton).setOnClickListener(view -> showPlatformSettings());
-        findViewById(R.id.copyDiagnosticsButton).setOnClickListener(
-                view -> copyRequestDiagnostics());
         confirmButton.setOnClickListener(view -> confirmAuthentication());
         authConfirmButton.setOnClickListener(view -> confirmAuthentication());
         findViewById(R.id.authBackButton).setOnClickListener(view -> leaveAuthentication());
-        syncButton.setOnClickListener(view -> syncData());
+        syncButton.setOnClickListener(view -> authorize("快速同步", k -> syncData(false,false,k)));
+        syncButton.setOnLongClickListener(view -> {
+            authorize("完整同步", k -> syncData(false,true,k));
+            return true;
+        });
         findViewById(R.id.tasksTab).setOnClickListener(view -> showTasks());
         findViewById(R.id.calendarTab).setOnClickListener(view -> showCalendar());
         findViewById(R.id.coursesTab).setOnClickListener(view -> showCourses());
@@ -239,14 +419,10 @@ public final class MainActivity extends Activity {
         findViewById(R.id.settingsBackButton).setOnClickListener(view -> leavePlatformSettings());
         findViewById(R.id.avatarButton).setOnClickListener(view -> chooseAvatar());
         findViewById(R.id.saveProfileButton).setOnClickListener(view -> saveProfile());
-        findViewById(R.id.accountSwitchButton).setOnClickListener(view -> switchAccount());
-        findViewById(R.id.accountRebuildButton).setOnClickListener(view -> rebuildAccount());
-        findViewById(R.id.accountDeleteButton).setOnClickListener(view -> confirmDeleteAccount());
         findViewById(R.id.clearMoocButton).setOnClickListener(view -> confirmClearPlatform(Platform.MOOC));
         findViewById(R.id.clearYanheButton).setOnClickListener(view -> confirmClearPlatform(Platform.YANHE));
-        findViewById(R.id.clearZhiyuanButton).setOnClickListener(view -> confirmClearPlatform(Platform.ZHIYUAN));
-        findViewById(R.id.accountManageButton).setOnClickListener(view -> showAccountManager());
-        findViewById(R.id.materialDownloadButton).setOnClickListener(view -> showMaterialCenter());
+
+        findViewById(R.id.materialDownloadButton).setOnClickListener(view -> authorize("读取课程资料",this::showMaterialCenter));
         findViewById(R.id.accountManageBackButton).setOnClickListener(view -> leaveAccountManager());
         findViewById(R.id.profileManageButton).setOnClickListener(view -> showProfile());
         findViewById(R.id.profileBackButton).setOnClickListener(view -> leaveProfile());
@@ -258,14 +434,58 @@ public final class MainActivity extends Activity {
                 maybeShowDeadlineWindow();
             }
         });
-        loadProfile();
-        autoSyncCheck.setOnCheckedChangeListener((button, checked) ->
-                getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit()
-                        .putBoolean("auto_sync", checked).apply());
+        boolean existingInstall = profile().contains("active_account") ||
+                profile().contains("account_names") || profile().contains("auto_sync") ||
+                vault.contains("active_account");
+        if (!loadProfile()) return;
+        getSystemService(android.app.job.JobScheduler.class).cancel(4831);
+        getSystemService(android.app.NotificationManager.class).cancel(4831);
+        profile().edit().remove("reminder_owner").apply();
+        findViewById(R.id.passwordButton).setOnClickListener(v -> managePassword());
+        refreshPassword();
+        if (protectedMode()) clearBrowserSessions();
+        autoSyncCheck.setOnCheckedChangeListener((button, checked) -> {
+            if (button.isEnabled()) profile().edit().putBoolean("auto_sync", checked).apply();
+        });
         showTasks();
-        validateSavedSessions();
-        if (autoSyncCheck.isChecked() && hasSavedAuthentication()) syncData();
-        else maybeShowDeadlineWindow();
+        showUpdateIfNeeded(existingInstall);
+    }
+
+    private void showUpdateIfNeeded(boolean existingInstall) {
+        final android.content.pm.PackageInfo info;
+        try { info = getPackageManager().getPackageInfo(getPackageName(),0); }
+        catch (android.content.pm.PackageManager.NameNotFoundException unavailable) {
+            startDashboard();
+            return;
+        }
+        int code = info.versionCode;
+        String key = "update_seen_version";
+        int seen = profile().getInt(key,0);
+        if (!UpdateNotice.needed(seen,code,existingInstall || info.lastUpdateTime > info.firstInstallTime)) {
+            if (seen < code) profile().edit().putInt(key,code).apply();
+            startDashboard();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("DDL Radar 已更新至 " + info.versionName)
+                .setMessage("• 轻点同步可快速更新，长按可完整检查课程。\n\n"
+                        + "• 新增新版延河待办和消息。截止时间不明确时，可手动设置或忽略。\n\n"
+                        + "• 暂时隐藏多账户切换，保留当前账户。原账户密码可用于首次验证。\n\n"
+                        + "• 在「平台登录与同步」管理同步密码。设置后暂停自动同步，历史任务仍可查看。")
+                .setCancelable(false)
+                .setPositiveButton("知道了",(dialog,which) -> {
+                    profile().edit().putInt(key,code).apply();
+                    startDashboard();
+                }).show();
+    }
+
+    private void startDashboard() {
+        maybeShowDeadlineWindow();
+        if (cacheUnreadable) {
+            tip("无法读取本地任务，已保留原数据并暂停自动同步");
+            return;
+        }
+        if (!protectedMode() && autoSyncCheck.isChecked() && hasSavedAuthentication()) syncData(true,false,null);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -302,14 +522,25 @@ public final class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return false;
+                Uri uri = request.getUrl();
+                if (currentPlatform != null) return !"https".equals(uri.getScheme());
+                if (request.isForMainFrame() && request.hasGesture() && "https".equals(uri.getScheme())
+                        && uri.getUserInfo()==null && uri.getHost()!=null) {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW,uri)); }
+                    catch (android.content.ActivityNotFoundException ignored) { tip("未找到浏览器"); }
+                }
+                return true;
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
                 super.onReceivedError(view, request, error);
-                if (request.isForMainFrame()
+                if (request.isForMainFrame() && awaitingZhiyuanPage) {
+                    dismissAuthWait();
+                    authStatusText.setText("智园加载失败，认证未完成。请返回重试。");
+                }
+                if (currentPlatform != null && request.isForMainFrame()
                         && error.getErrorCode() == WebViewClient.ERROR_HOST_LOOKUP) {
                     verifyFailedDomain(request.getUrl());
                 }
@@ -318,6 +549,8 @@ public final class MainActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(
                     WebView view, WebResourceRequest request) {
+                if (currentPlatform==null) return new WebResourceResponse("text/plain","UTF-8",
+                        new ByteArrayInputStream(new byte[0]));
                 recordCandidateRequest(request);
                 String url = request.getUrl().toString().toLowerCase(Locale.ROOT);
                 String host = request.getUrl().getHost();
@@ -335,6 +568,28 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (authenticationSaveInProgress || authFinished) return;
+                if (awaitingZhiyuanPage) {
+                    if (url == null || !url.equals(view.getUrl())
+                            || !"https".equals(Uri.parse(url).getScheme())
+                            || "aita.yanhekt.cn".equals(Uri.parse(url).getHost())) return;
+                    dismissAuthWait();
+                }
+                if (currentPlatform == Platform.CDC) {
+                    authStatusText.setText("请核对当前账号，首页待办加载后确认");
+                    if (CdcData.HOME.equals(url) || (CdcData.HOME + "/").equals(url)) {
+                        view.evaluateJavascript("if(location.origin==='https://zy-cdc.bit.edu.cn'){"
+                                + "let m=document.querySelector('meta[name=viewport]');"
+                                + "if(m)m.content='width=1280,user-scalable=yes';}", null);
+                    }
+                    return;
+                }
+                if (currentPlatform == Platform.ZHIYUAN) {
+                    authStatusText.setText("第 2 步：请登录智园，进入课程后点击确认");
+                    authConfirmButton.setVisibility(View.VISIBLE);
+                    authConfirmButton.setEnabled(true);
+                    return;
+                }
                 if (currentPlatform != null
                         && !(currentPlatform == Platform.MOOC && moocCourseMode)) {
                     statusText.setText(getString(R.string.auth_instructions, currentPlatform.title));
@@ -348,6 +603,7 @@ public final class MainActivity extends Activity {
     }
 
     private void verifyFailedDomain(Uri failedUri) {
+        int generation = authGeneration;
         String host = failedUri == null ? null : failedUri.getHost();
         if (TextUtils.isEmpty(host)) return;
         executor.execute(() -> {
@@ -361,9 +617,10 @@ public final class MainActivity extends Activity {
             }
             final boolean domainResolved = resolved;
             runOnUiThread(() -> {
+                if (generation != authGeneration || isDestroyed() || currentPlatform==null) return;
                 if (domainResolved) {
                     statusText.setText("域名已恢复，正在重新加载…");
-                    webView.loadUrl(failedUri.toString());
+                    if (currentPlatform != null) webView.loadUrl(failedUri.toString());
                 } else {
                     webView.stopLoading();
                     webView.clearCache(true);
@@ -376,6 +633,41 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void showAuthWait(String message, boolean loadingPage) {
+        dismissAuthWait();
+        if (isFinishing() || isDestroyed()) return;
+        awaitingZhiyuanPage = loadingPage;
+        authStatusText.setText(message);
+        ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true);
+        authWait = new AlertDialog.Builder(this)
+                .setTitle("认证尚未完成")
+                .setMessage(message)
+                .setView(progress)
+                .setNegativeButton("查看页面", null)
+                .create();
+        authWait.setCanceledOnTouchOutside(false);
+        authWait.show();
+        webView.postDelayed(authSlow, 8000);
+        if (loadingPage) webView.postDelayed(pageTimeout, 30000);
+    }
+
+    private void dismissAuthWait() {
+        awaitingZhiyuanPage = false;
+        webView.removeCallbacks(authSlow);
+        webView.removeCallbacks(pageTimeout);
+        if (authWait != null) authWait.dismiss();
+        authWait = null;
+    }
+
+    private void requestLogin(Platform platform) {
+        authorize("平台认证", access -> {
+            if (cookieRestoreInProgress || authenticationSaveInProgress) { tip("请稍后再试"); return; }
+            loginKey = access;
+            openLogin(platform);
+        });
+    }
+
     private void openLogin(Platform platform) {
         if (cookieRestoreInProgress || authenticationSaveInProgress) {
             Toast.makeText(this, "正在处理登录状态，请稍候", Toast.LENGTH_SHORT).show();
@@ -383,7 +675,11 @@ public final class MainActivity extends Activity {
         }
         // Cancel large images/scripts still loading from the previous platform first.
         webView.stopLoading();
+        authGeneration++;
+        authFinished = false;
         currentPlatform = platform;
+        webView.removeJavascriptInterface("DDLNative");
+        if (platform == Platform.MOOC) moocCsrfKey = null;
         webView.setVisibility(View.VISIBLE);
         accountPanel.setVisibility(View.GONE);
         settingsPanel.setVisibility(View.GONE);
@@ -392,31 +688,41 @@ public final class MainActivity extends Activity {
         bottomBar.setVisibility(View.GONE);
         edgeHandle.setVisibility(View.GONE);
         moocCourseMode = false;
-        activeUserAgent = platform == Platform.MOOC ? DESKTOP_USER_AGENT : mobileUserAgent;
+        boolean desktop = platform == Platform.MOOC || platform == Platform.CDC;
+        activeUserAgent = desktop ? DESKTOP_USER_AGENT : mobileUserAgent;
         webView.getSettings().setUserAgentString(activeUserAgent);
         webView.getSettings().setCacheMode(platform == Platform.YANHE
                 ? WebSettings.LOAD_NO_CACHE : WebSettings.LOAD_DEFAULT);
         webView.getSettings().setLoadsImagesAutomatically(true);
         webView.getSettings().setBlockNetworkImage(false);
-        webView.getSettings().setUseWideViewPort(platform == Platform.MOOC);
-        webView.getSettings().setLoadWithOverviewMode(platform == Platform.MOOC);
-        synchronized (requestTrace) {
-            requestTrace.clear();
-        }
+        webView.getSettings().setUseWideViewPort(desktop);
+        webView.getSettings().setLoadWithOverviewMode(desktop);
         // Do not wait for every image/script on the desktop site before allowing confirmation.
         confirmButton.setEnabled(true);
         confirmButton.setVisibility(View.VISIBLE);
         statusText.setText(getString(R.string.opening_auth, platform.title));
         authStatusText.setText(getString(R.string.opening_auth, platform.title));
         authConfirmButton.setEnabled(true);
+        authConfirmButton.setVisibility(View.VISIBLE);
+        if (platform == Platform.ZHIYUAN) {
+            authConfirmButton.setEnabled(false);
+            confirmButton.setEnabled(false);
+            showAuthWait("延河已连接，正在打开智园课堂。请稍候，进入后还需确认。", true);
+        }
         webView.requestFocus(View.FOCUS_DOWN);
         webView.loadUrl(platform.loginUrl);
     }
 
     private void leaveAuthentication() {
+        loginKey = null;
+        authGeneration++;
+        authenticationSaveInProgress = false;
+        dismissAuthWait();
         webView.stopLoading();
+        if (protectedMode()) clearBrowserSessions();
         webView.clearFocus();
         webView.clearHistory();
+        webView.addJavascriptInterface(new LocalStateBridge(), "DDLNative");
         InputMethodManager keyboard =
                 (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         keyboard.hideSoftInputFromWindow(webView.getWindowToken(), 0);
@@ -518,9 +824,7 @@ public final class MainActivity extends Activity {
         bottomBar.setVisibility(View.GONE);
         webView.setVisibility(View.GONE);
         edgeHandle.setVisibility(View.GONE);
-        SharedPreferences prefs = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE);
-        nameInput.setText(prefs.getString("nickname_" + accountId(activeAccount),
-                activeAccount));
+        nameInput.setText(profileTitle.getText());
         profileAccountNameInput.setText(activeAccount);
         profilePasswordInput.setText("");
     }
@@ -536,12 +840,20 @@ public final class MainActivity extends Activity {
 
     private void updatePlatformLabels() {
         moocCheck.setText("MOOC　" + authenticationLabel(Platform.MOOC));
+        ((Button) findViewById(R.id.cdcButton)).setText("新版延河 · " + authenticationLabel(Platform.CDC)
+                + "（点击登录，长按清除）");
         yanheCheck.setText("延河课堂　" + authenticationLabel(Platform.YANHE));
-        zhiyuanCheck.setText("智园课堂　" + authenticationLabel(Platform.ZHIYUAN));
+
         statusText.setText(sessionSummary());
     }
 
     private String authenticationLabel(Platform platform) {
+        if (platform == Platform.YANHE) {
+            boolean a = vault.contains(key(platform));
+            boolean b = vault.contains(key(Platform.ZHIYUAN));
+            if (a != b) return "部分认证";
+            if (b && unverifiedSessions.contains(key(Platform.ZHIYUAN))) return "待验证";
+        }
         String sessionKey = key(platform);
         if (!vault.contains(sessionKey)) return "未认证";
         return unverifiedSessions.contains(sessionKey) ? "待联网验证 …" : "已认证 ✓";
@@ -607,92 +919,49 @@ public final class MainActivity extends Activity {
 
     private void saveProfile() {
         String nickname = nameInput.getText().toString().trim();
-        String newAccount = profileAccountNameInput.getText().toString().trim();
-        String newPassword = profilePasswordInput.getText().toString();
         if (nickname.isEmpty()) nickname = "默认用户";
-        if (newAccount.isEmpty()) newAccount = activeAccount;
-        SharedPreferences prefs = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE);
-        String oldAccount = activeAccount;
-        if (!newAccount.equals(oldAccount) && newPassword.isEmpty()) {
-            Toast.makeText(this, "修改账户名称时请同时设置新密码", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (!newAccount.equals(oldAccount)) {
-            Set<String> accounts = new java.util.LinkedHashSet<>(prefs.getStringSet(
-                    "account_names", java.util.Collections.emptySet()));
-            if (accounts.contains(newAccount)) {
-                Toast.makeText(this, "该账户名称已经存在，请直接切换账户", Toast.LENGTH_LONG).show();
-                return;
-            }
-            for (Platform platform : Platform.values()) {
-                if (vault.contains(keyFor(newAccount, platform))) {
-                    Toast.makeText(this, "新账户名称已有认证数据，无法覆盖", Toast.LENGTH_LONG).show();
-                    return;
-                }
-            }
-            Map<Platform, String> snapshots = new LinkedHashMap<>();
-            try {
-                for (Platform platform : Platform.values()) {
-                    String saved = vault.get(keyFor(oldAccount, platform));
-                    if (saved != null) snapshots.put(platform, saved);
-                }
-                for (Map.Entry<Platform, String> item : snapshots.entrySet()) {
-                    vault.put(keyFor(newAccount, item.getKey()), item.getValue());
-                }
-            } catch (Exception error) {
-                for (Platform platform : Platform.values()) vault.remove(keyFor(newAccount, platform));
-                Toast.makeText(this, "账户迁移失败，旧账户保持不变", Toast.LENGTH_LONG).show();
-                return;
-            }
-            accounts.remove(oldAccount);
-            accounts.add(newAccount);
-            String oldAvatar = prefs.getString("avatar_" + accountId(oldAccount), null);
-            String oldCache = prefs.getString("result_cache_" + accountId(oldAccount), null);
-            SharedPreferences.Editor rename = prefs.edit().putStringSet("account_names", accounts)
-                    .putString("active_account", newAccount)
-                    .putString("nickname_" + accountId(newAccount), nickname)
-                    .putString("account_password_" + accountId(newAccount),
-                            passwordProof(newAccount, newPassword))
-                    .remove("nickname_" + accountId(oldAccount))
-                    .remove("avatar_" + accountId(oldAccount))
-                    .remove("result_cache_" + accountId(oldAccount))
-                    .remove("account_password_" + accountId(oldAccount));
-            if (oldAvatar != null) rename.putString("avatar_" + accountId(newAccount), oldAvatar);
-            if (oldCache != null) rename.putString("result_cache_" + accountId(newAccount), oldCache);
-            if (!rename.commit()) {
-                for (Platform platform : Platform.values()) vault.remove(keyFor(newAccount, platform));
-                Toast.makeText(this, "账户映射保存失败，旧账户保持不变", Toast.LENGTH_LONG).show();
-                return;
-            }
-            for (Platform platform : snapshots.keySet()) vault.remove(keyFor(oldAccount, platform));
-            synchronized (accountResults) {
-                RadarSync.Result cached = accountResults.remove(oldAccount);
-                if (cached != null) accountResults.put(newAccount, cached);
-            }
-            activeAccount = newAccount;
-            accountNameInput.setText(newAccount);
-        } else {
-            SharedPreferences.Editor edit = prefs.edit()
-                    .putString("nickname_" + accountId(activeAccount), nickname);
-            if (!newPassword.isEmpty()) edit.putString("account_password_" + accountId(activeAccount),
-                    passwordProof(activeAccount, newPassword));
-            if (!edit.commit()) {
-                Toast.makeText(this, "个人资料保存失败", Toast.LENGTH_LONG).show();
-                return;
-            }
-        }
+        try { vault.put("nickname_" + accountId(activeAccount),nickname); }
+        catch (Exception unavailable) { tip("昵称加密保存失败"); return; }
         profilePasswordInput.setText("");
         profileTitle.setText(nickname);
         renderAccountList();
         Toast.makeText(this, "个人资料已保存", Toast.LENGTH_SHORT).show();
     }
 
-    private void loadProfile() {
-        SharedPreferences prefs = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE);
-        activeAccount = prefs.getString("active_account", "default");
-        migrateLegacyDefaultSessions(activeAccount);
-        markAllSavedSessionsUnverified();
-        String name = prefs.getString("nickname_" + accountId(activeAccount), activeAccount);
+    private boolean loadProfile() {
+        SharedPreferences prefs = profile();
+        String name;
+        try {
+            String stored = vault.get("active_account");
+            activeAccount = stored == null ? prefs.getString("active_account","default") : stored;
+            SharedPreferences.Editor migration = prefs.edit();
+            if (stored == null) vault.put("active_account",activeAccount);
+            if (prefs.contains("account_names")) {
+                Set<String> names = prefs.getStringSet("account_names",Collections.emptySet());
+                vault.put("account_names",new JSONArray(names).toString());
+                migration.remove("account_names");
+            }
+            for (String key : prefs.getAll().keySet()) if (key.startsWith("nickname_")) {
+                if (!vault.contains(key)) vault.put(key,prefs.getString(key,""));
+                migration.remove(key);
+            }
+            name = vault.get("nickname_" + accountId(activeAccount));
+            if (!migration.remove("active_account").commit()) throw new IllegalStateException();
+        } catch (Exception unavailable) {
+            new AlertDialog.Builder(this).setTitle("无法打开加密资料")
+                    .setMessage("请重新打开应用。为避免覆盖原有记录，本次不会同步。")
+                    .setCancelable(false).setPositiveButton("关闭",(dialog,w) -> finish()).show();
+            return false;
+        }
+        java.util.List<String> entries = new java.util.ArrayList<>();
+        for (Platform p : Platform.values()) {
+            entries.add(key(p));
+            if ("default".equals(activeAccount)) entries.add("session_" + p.name().toLowerCase(Locale.ROOT));
+        }
+        vault.bind(accountId(activeAccount),entries.toArray(new String[0]));
+        if (!vault.locked()) migrateLegacyDefaultSessions(activeAccount);
+        markSavedSessionsUnverified(activeAccount);
+        if (name == null) name = "default".equals(activeAccount) ? "默认用户" : activeAccount;
         nameInput.setText(name);
         profileTitle.setText(name);
         profileAccountNameInput.setText(activeAccount);
@@ -701,14 +970,14 @@ public final class MainActivity extends Activity {
         if (avatar != null) setAvatar(Uri.parse(avatar));
         moocCheck.setChecked(prefs.getBoolean("sync_mooc", true));
         yanheCheck.setChecked(prefs.getBoolean("sync_yanhe", true));
-        zhiyuanCheck.setChecked(prefs.getBoolean("sync_zhiyuan", true));
+
         autoSyncCheck.setChecked(prefs.getBoolean("auto_sync", true));
         deadlineReminderCheck.setChecked(prefs.getBoolean("deadline_reminder", false));
         accountNameInput.setText(activeAccount);
-        ensureAccountRegistered(activeAccount);
         lastResult = loadResultCache(activeAccount);
         if (lastResult != null) accountResults.put(activeAccount, lastResult);
         renderAccountList();
+        return true;
     }
 
     private void switchAccount() {
@@ -737,6 +1006,7 @@ public final class MainActivity extends Activity {
         migrateLegacyDefaultSessions(name);
         markSavedSessionsUnverified(name);
         if (syncFuture != null) syncFuture.cancel(true);
+        clearSyncProgress();
         accountPasswordInput.setText("");
         synchronized (accountResults) {
             lastResult = accountResults.get(name);
@@ -752,34 +1022,29 @@ public final class MainActivity extends Activity {
 
     private void confirmClearPlatform(Platform platform) {
         new AlertDialog.Builder(this).setTitle("清除" + platform.title + "认证？")
-                .setMessage("只清除当前账户在该平台的登录状态，不删除已缓存的课程和任务。")
+                .setMessage("清除当前账户的登录状态，保留课程和任务。清除延河时会同时清除新版延河和智园认证。")
                 .setNegativeButton("取消", (dialog, which) -> clearPendingMaterialDownload())
-                .setPositiveButton("清除", (dialog, which) -> clearPlatformAuthentication(platform))
+                .setPositiveButton("清除", (dialog, which) -> authorize("清除认证", access -> {
+                    if (syncFuture != null && !syncFuture.isDone()) { tip("请等待同步完成"); return; }
+                    clearPlatformAuthentication(platform);
+                    clearBrowserSessions();
+                }))
                 .show();
     }
 
     private void clearPlatformAuthentication(Platform platform) {
+        if (platform == Platform.YANHE) {
+            clearPlatformAuthentication(Platform.ZHIYUAN);
+            clearPlatformAuthentication(Platform.CDC);
+        }
         String sessionKey = keyFor(activeAccount, platform);
+        forgetDay(sessionKey);
         vault.remove(sessionKey);
         unverifiedSessions.remove(sessionKey);
-        expireCookies(platform.loginUrl);
-        expireCookies(platform.checkUrl);
         if (platform == Platform.MOOC) moocCsrfKey = null;
         updatePlatformLabels();
         renderAccountList();
         statusText.setText(platform.title + "登录状态已清除");
-    }
-
-    private void expireCookies(String url) {
-        CookieManager manager = CookieManager.getInstance();
-        String header = manager.getCookie(url);
-        if (TextUtils.isEmpty(header)) return;
-        for (String cookie : header.split(";\\s*")) {
-            int equals = cookie.indexOf('=');
-            if (equals > 0) manager.setCookie(url, cookie.substring(0, equals).trim()
-                    + "=; Max-Age=0; Path=/");
-        }
-        manager.flush();
     }
 
     private void rebuildAccount() {
@@ -867,11 +1132,18 @@ public final class MainActivity extends Activity {
     }
 
     private void clearAccountData(String name, boolean removeRegistration) {
-        for (Platform platform : Platform.values()) vault.remove(keyFor(name, platform));
+        SharedPreferences profile = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE);
+        if (name.equals(activeAccount)) clearSyncProgress();
+        profile.edit().remove("reminded_" + accountId(name)).apply();
+        for (Platform platform : Platform.values()) {
+            vault.remove(keyFor(name, platform));
+            forgetDay(keyFor(name, platform));
+        }
+        vault.remove("tasks_" + accountId(name));
         synchronized (accountResults) { accountResults.remove(name); }
         SharedPreferences prefs = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE);
         String id = accountId(name);
-        SharedPreferences.Editor editor = prefs.edit().remove("result_cache_" + id)
+        SharedPreferences.Editor editor = prefs.edit().remove("sync_last_" + id).remove("result_cache_" + id)
                 .remove("nickname_" + id).remove("avatar_" + id)
                 .remove("account_password_" + id);
         if (removeRegistration) {
@@ -898,7 +1170,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static String accountId(String name) {
+    static String accountId(String name) {
         return digest("account:" + name).substring(0, 16);
     }
 
@@ -927,7 +1199,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderAccountList() {
-        if (accountList == null) return;
+        if (accountList == null || accountManagePanel.getVisibility()!=View.VISIBLE) return;
         accountList.removeAllViews();
         currentAccountText.setText("当前账户：" + activeAccount);
         drawerAccountSummary.setText("当前账户：" + activeAccount);
@@ -941,8 +1213,9 @@ public final class MainActivity extends Activity {
             button.setAllCaps(false);
             StringBuilder state = new StringBuilder();
             appendAccountState(state, account, Platform.MOOC, "MOOC");
+            appendAccountState(state, account, Platform.CDC, "新版延河");
             appendAccountState(state, account, Platform.YANHE, "延河");
-            appendAccountState(state, account, Platform.ZHIYUAN, "智园");
+
             button.setText((account.equals(activeAccount) ? "当前｜" : "") + account
                     + "｜" + (state.length() == 0 ? "未登录平台" : state.toString().trim()));
             button.setOnClickListener(view -> {
@@ -958,6 +1231,7 @@ public final class MainActivity extends Activity {
     private void restoreAccountCookies(String name) {
         cookieRestoreInProgress = true;
         CookieManager manager = CookieManager.getInstance();
+        moocCsrfKey = null;
         manager.removeAllCookies(removed -> {
             int restored = 0;
             for (Platform platform : Platform.values()) {
@@ -969,9 +1243,10 @@ public final class MainActivity extends Activity {
                     java.util.Iterator<String> urls = cookies.keys();
                     while (urls.hasNext()) {
                         String url = urls.next();
+                        if (platform == Platform.YANHE && url.startsWith(ZHIYUAN_LOGIN)) continue;
                         String header = cookies.optString(url);
                         for (String cookie : header.split(";\\s*")) {
-                            if (!cookie.isBlank() && cookie.contains("=")) {
+                            if (!cookie.trim().isEmpty() && cookie.contains("=")) {
                                 manager.setCookie(url, cookie);
                             }
                         }
@@ -1079,6 +1354,7 @@ public final class MainActivity extends Activity {
     private String sessionSummary() {
         StringBuilder result = new StringBuilder("认证状态：");
         for (Platform platform : Platform.values()) {
+            if (platform == Platform.ZHIYUAN) continue;
             result.append(platform.title).append(' ')
                     .append(authenticationLabel(platform)).append("  ");
         }
@@ -1104,11 +1380,12 @@ public final class MainActivity extends Activity {
     private void markSavedSessionsUnverified(String account) {
         for (Platform platform : Platform.values()) {
             String sessionKey = keyFor(account, platform);
-            if (vault.contains(sessionKey)) unverifiedSessions.add(sessionKey);
+            if (vault.contains(sessionKey) && !verifiedToday(sessionKey)) unverifiedSessions.add(sessionKey);
         }
     }
 
     private void confirmAuthentication() {
+        if (awaitingZhiyuanPage || authFinished) return;
         if (currentPlatform == null) {
             return;
         }
@@ -1117,161 +1394,137 @@ public final class MainActivity extends Activity {
             return;
         }
         Platform platform = currentPlatform;
+        if (protectedMode() && loginKey==null) return;
+        if (platform == Platform.CDC) {
+            Uri page = Uri.parse(webView.getUrl() == null ? "" : webView.getUrl());
+            if (!"https".equals(page.getScheme()) || !"zy-cdc.bit.edu.cn".equals(page.getAuthority())
+                    || !("/zh-Hans/home".equals(page.getPath()) || "/zh-Hans/home/".equals(page.getPath()))) {
+                authStatusText.setText("请先登录当前账户并进入新版首页");
+                return;
+            }
+        }
         String account = activeAccount;
         authenticationSaveInProgress = true;
         confirmButton.setEnabled(false);
         authConfirmButton.setEnabled(false);
         statusText.setText(getString(R.string.validating_auth, platform.title));
         authStatusText.setText(getString(R.string.validating_auth, platform.title));
+        if (platform == Platform.YANHE) showAuthWait("第 1 步：正在验证延河课堂，请稍候。", false);
+        if (platform == Platform.ZHIYUAN) showAuthWait("第 2 步：正在验证智园课堂，请稍候。", false);
+        int generation = authGeneration;
         CookieManager.getInstance().flush();
-        executor.execute(() -> validateAndSave(account, platform));
+        executor.execute(vault.scoped(loginKey,() -> validateAndSave(account, platform, generation)));
     }
 
-    private void validateAndSave(String account, Platform platform) {
+    private void validateAndSave(String account, Platform platform, int generation) {
         try {
+            if (generation != authGeneration) return;
+            String observedCsrf = moocCsrfKey;
             Map<String, String> snapshots = cookiesFor(platform);
             String requestCookies = snapshots.get(platform.checkUrl);
-            if (requestCookies == null || requestCookies.isBlank()) {
-                vault.remove(keyFor(account, platform));
+            if (requestCookies == null || requestCookies.trim().isEmpty()) {
                 throw new IllegalStateException("未找到登录 Cookie，请确认已经完成认证");
             }
-            if (platform == Platform.MOOC) {
-                if (TextUtils.isEmpty(moocCsrfKey)) {
-                    vault.remove(keyFor(account, platform));
+            if (platform == Platform.CDC) {
+                RadarSync.readCdc(new RadarSync.CdcSession(snapshots.get(CdcData.HOME), requestCookies),
+                        DESKTOP_USER_AGENT);
+            } else if (platform == Platform.MOOC) {
+                if (TextUtils.isEmpty(observedCsrf)) {
                     throw new IllegalStateException("未读取到 MOOC CSRF，请进入课程页后重试");
                 }
-                validateMoocSession(requestCookies, moocCsrfKey);
+                RadarSync.validateMooc(requestCookies, observedCsrf, DESKTOP_USER_AGENT);
+            } else if (platform == Platform.YANHE) {
+                RadarSync.yanhePage(1, 1, requestCookies, mobileUserAgent);
             } else {
-                Validation result = request(platform.checkUrl, requestCookies);
-                if (!result.ok) {
-                    vault.remove(keyFor(account, platform));
-                    throw new IllegalStateException("接口返回 " + result.status
-                            + "，请确认已进入课程页面后重试");
-                }
+                RadarSync.todos(requestCookies, DESKTOP_USER_AGENT);
             }
+            if (generation != authGeneration || !account.equals(activeAccount)) return;
+            if (platform==Platform.MOOC && (!TextUtils.equals(observedCsrf,moocCsrfKey) ||
+                    !requestCookies.equals(cookiesFor(platform).get(platform.checkUrl))))
+                throw new IllegalStateException("MOOC CSRF");
             JSONObject payload = new JSONObject();
             payload.put("platform", platform.name());
             payload.put("saved_at", System.currentTimeMillis());
             payload.put("cookies", new JSONObject(snapshots));
-            if (platform == Platform.MOOC && !TextUtils.isEmpty(moocCsrfKey)) {
-                payload.put("csrf_key", moocCsrfKey);
+            if (platform == Platform.MOOC && !TextUtils.isEmpty(observedCsrf)) {
+                payload.put("csrf_key", observedCsrf);
             }
             vault.put(keyFor(account, platform), payload.toString());
-            unverifiedSessions.remove(keyFor(account, platform));
+            markVerified(keyFor(account, platform));
+            if (platform == Platform.YANHE) runOnUiThread(() -> {
+                if (generation == authGeneration && authWait != null) {
+                    authStatusText.setText("延河已连接，正在验证智园课堂…");
+                    authWait.setMessage("第 2 步：正在验证智园课堂，请稍候。");
+                }
+            });
+            boolean needSecond = platform == Platform.YANHE && !recoverSession(account, Platform.ZHIYUAN);
             runOnUiThread(() -> {
+                if (generation != authGeneration) return;
+                dismissAuthWait();
                 authenticationSaveInProgress = false;
                 if (!account.equals(activeAccount)) return;
+                if (needSecond) {
+                    forgetDay(keyFor(account, Platform.ZHIYUAN));
+                    updatePlatformLabels();
+                    openLogin(Platform.ZHIYUAN);
+                    return;
+                }
+                authFinished = true;
                 confirmButton.setVisibility(View.GONE);
                 confirmButton.setEnabled(true);
-                authConfirmButton.setEnabled(true);
-                authStatusText.setText(getString(R.string.auth_success, platform.title));
-                statusText.setText(getString(R.string.auth_success, platform.title));
+                authConfirmButton.setVisibility(View.GONE);
+                authStatusText.setText(platform == Platform.MOOC || platform == Platform.CDC
+                        ? getString(R.string.auth_success, platform.title)
+                        : "延河和智园均已认证，可以返回同步");
                 updatePlatformLabels();
             });
         } catch (Exception error) {
-            if (vault.contains(keyFor(account, platform))) {
-                unverifiedSessions.add(keyFor(account, platform));
-            }
+            if (generation != authGeneration) return;
+            forgetDay(keyFor(account, platform));
             runOnUiThread(() -> {
+                if (generation != authGeneration) return;
+                dismissAuthWait();
                 authenticationSaveInProgress = false;
                 if (!account.equals(activeAccount)) return;
-                statusText.setText(getString(
-                        R.string.auth_failed, platform.title, error.getMessage()));
+                String reason = platform == Platform.CDC
+                        ? "未能读取新版首页或课程，请检查登录后重试" : safeFailure(error);
+                statusText.setText(getString(R.string.auth_failed, platform.title, reason));
                 confirmButton.setVisibility(View.VISIBLE);
                 confirmButton.setEnabled(true);
                 authConfirmButton.setEnabled(true);
                 authStatusText.setText(getString(
-                        R.string.auth_failed, platform.title, error.getMessage()));
+                        R.string.auth_failed, platform.title, reason));
             });
         }
     }
 
+
+    private static String safeFailure(Exception error) {
+        if (RadarSync.isAuthenticationFailure(error)) return "登录已失效，请重新认证";
+        if (error instanceof java.io.IOException) return "网络或文件读写失败，请稍后重试";
+        String reason = String.valueOf(error.getMessage());
+        if (reason.contains("403")) return "暂无此资源的访问权限";
+        if (reason.contains("MOOC CSRF")) return "请进入 MOOC 课程页后重试";
+        if (reason.contains("Cookie")) return "请完成登录后重试";
+        return "操作失败，请检查登录状态后重试";
+    }
 
     private Map<String, String> cookiesFor(Platform platform) {
         CookieManager manager = CookieManager.getInstance();
         Map<String, String> result = new LinkedHashMap<>();
         String[] urls;
         if (platform == Platform.YANHE) {
-            urls = new String[]{YANHE_LOGIN, YANHE_CHECK, ZHIYUAN_LOGIN};
+            urls = new String[]{YANHE_LOGIN, YANHE_CHECK};
         } else {
             urls = new String[]{platform.loginUrl, platform.checkUrl};
         }
         for (String url : urls) {
             String cookies = manager.getCookie(url);
-            if (cookies != null && !cookies.isBlank()) {
+            if (cookies != null && !cookies.trim().isEmpty()) {
                 result.put(url, cookies);
             }
         }
         return result;
-    }
-
-    private Validation request(String address, String cookies) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setInstanceFollowRedirects(true);
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(20_000);
-        connection.setRequestProperty("Accept", "application/json,text/html;q=0.9,*/*;q=0.8");
-        connection.setRequestProperty("Cookie", cookies);
-        connection.setRequestProperty("User-Agent", activeUserAgent);
-        int status = connection.getResponseCode();
-        String finalUrl = connection.getURL().toString().toLowerCase(Locale.ROOT);
-        String contentType = connection.getContentType();
-        InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-        String body = readAtMost(stream, 4096);
-        connection.disconnect();
-        String lowerBody = body.toLowerCase(Locale.ROOT);
-        boolean looksLikeLogin = body.contains("统一身份认证")
-                || lowerBody.contains("forcelogin")
-                || lowerBody.contains("login-form")
-                || lowerBody.contains("name=\"password\"")
-                || finalUrl.contains("/login")
-                || finalUrl.contains("/cas/")
-                || finalUrl.contains("oauth");
-        boolean apiRequest = address.contains("/api/") || address.contains("courseapi/");
-        boolean jsonPayload = body.trim().startsWith("{") || body.trim().startsWith("[")
-                || (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("json"));
-        return new Validation(status, status >= 200 && status < 300 && !looksLikeLogin
-                && (!apiRequest || jsonPayload));
-    }
-
-    private void validateMoocSession(String cookies, String csrf) throws Exception {
-        String address = "https://www.icourse163.org/web/j/"
-                + "learnerCourseRpcBean.getMyLearnedCoursePanelList.rpc?csrfKey="
-                + URLEncoder.encode(csrf, "UTF-8");
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(20_000);
-        connection.setRequestMethod("POST");
-        connection.setRequestProperty("Accept", "application/json,text/plain,*/*");
-        connection.setRequestProperty("Cookie", cookies);
-        connection.setRequestProperty("User-Agent", DESKTOP_USER_AGENT);
-        connection.setRequestProperty("Referer", "https://www.icourse163.org/home.htm");
-        byte[] body = "type=30&p=1&psize=1&courseType=1".getBytes(StandardCharsets.UTF_8);
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-        connection.setFixedLengthStreamingMode(body.length);
-        try (OutputStream output = connection.getOutputStream()) {
-            output.write(body);
-        }
-        int status = connection.getResponseCode();
-        InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-        String response = readAtMost(stream, 16_384);
-        connection.disconnect();
-        if (status == 401 || status == 403) {
-            throw new IllegalStateException("登录状态已失效（HTTP " + status + "）");
-        }
-        if (status < 200 || status >= 300) {
-            throw new IllegalStateException("MOOC 接口返回 HTTP " + status);
-        }
-        try {
-            JSONObject root = new JSONObject(response);
-            JSONObject result = root.optJSONObject("result");
-            if (result == null || result.optJSONArray("result") == null) {
-                throw new IllegalStateException("MOOC 登录状态已失效或课程接口拒绝访问");
-            }
-        } catch (org.json.JSONException error) {
-            throw new IllegalStateException("MOOC 登录状态已失效或接口未返回有效数据");
-        }
     }
 
     private static String readAtMost(InputStream stream, int limit) throws Exception {
@@ -1315,142 +1568,120 @@ public final class MainActivity extends Activity {
     }
 
     private void recordCandidateRequest(WebResourceRequest request) {
-        if (currentPlatform == null) {
-            return;
-        }
-        String raw = request.getUrl().toString();
-        String lower = raw.toLowerCase(Locale.ROOT);
-        String host = request.getUrl().getHost();
-        if (host == null
-                || host.endsWith("google-analytics.com")
-                || host.equals("timor.tech")
-                || lower.contains("/statistics/api/user-visits")) {
-            return;
-        }
-        if (currentPlatform == Platform.MOOC && TextUtils.isEmpty(moocCsrfKey)) {
-            String value = request.getUrl().getQueryParameter("csrfKey");
-            if (!TextUtils.isEmpty(value)) {
-                moocCsrfKey = value;
-            }
-        }
-        if (!lower.matches(".*(api|course|homework|quiz|exam|test|task|learn|term|todo|assignment).*")) {
-            return;
-        }
-        if (lower.matches(".*\\.(png|jpe?g|gif|webp|svg|css|js|woff2?|ttf)(\\?.*)?$")) {
-            return;
-        }
         Uri uri = request.getUrl();
-        Uri.Builder safe = uri.buildUpon().clearQuery().fragment(null);
-        for (String name : uri.getQueryParameterNames()) {
-            safe.appendQueryParameter(name, "<value>");
-        }
-        String line = platformForHost(host) + " " + request.getMethod() + " " + safe;
-        synchronized (requestTrace) {
-            if (requestTrace.size() < 250) {
-                requestTrace.add(line);
-            }
+        if (currentPlatform == Platform.MOOC && "www.icourse163.org".equals(uri.getHost())) {
+            String value = uri.getQueryParameter("csrfKey");
+            if (!TextUtils.isEmpty(value)) moocCsrfKey = value;
         }
     }
 
-    private static String platformForHost(String host) {
-        if (host.endsWith("icourse163.org")) {
-            return "MOOC";
+    private boolean syncData(boolean automatic, boolean force, javax.crypto.SecretKey access) {
+        if (protectedMode() && access==null) return false;
+        if (cacheUnreadable) {
+            if (!automatic) new AlertDialog.Builder(this)
+                    .setTitle("本地任务暂时无法读取")
+                    .setMessage("建议先重启应用重试。继续同步会用新结果替换无法读取的缓存，可能丢失本地修改。")
+                    .setNegativeButton("取消",null)
+                    .setPositiveButton("继续同步",(dialog,w) -> {
+                        cacheUnreadable = false;
+                        if (!syncData(false,force,access)) cacheUnreadable = true;
+                    }).show();
+            return false;
         }
-        if (host.endsWith("zy-eclass.bit.edu.cn")) {
-            return "ZHIYUAN";
-        }
-        if (host.endsWith("yanhekt.cn")) {
-            return "YANHE";
-        }
-        return "EXTERNAL";
-    }
-
-    private void copyRequestDiagnostics() {
-        StringBuilder output = new StringBuilder("DDL Radar Android request trace v1\n");
-        output.append("page=").append(sanitizedPageUrl()).append('\n');
-        synchronized (requestTrace) {
-            for (String line : requestTrace) {
-                output.append(line).append('\n');
-            }
-        }
-        ClipboardManager clipboard =
-                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        clipboard.setPrimaryClip(ClipData.newPlainText("DDL Radar 请求诊断", output));
-        Toast.makeText(this, R.string.diagnostics_copied, Toast.LENGTH_LONG).show();
-    }
-
-    private void syncData() {
         if (cookieRestoreInProgress || authenticationSaveInProgress) {
             Toast.makeText(this, "正在处理登录状态，请稍候", Toast.LENGTH_SHORT).show();
-            return;
+            return false;
+        }
+        if (syncFuture != null && !syncFuture.isDone()) return false;
+        if (!hasSavedAuthentication()) {
+            statusText.setText("请先登录已勾选的平台");
+            return false;
         }
         final String syncAccount = activeAccount;
+        android.content.SharedPreferences config = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE);
+        String stamp = "sync_last_" + accountId(syncAccount);
+        long elapsed = System.currentTimeMillis() - config.getLong(stamp, 0);
+        if (automatic && elapsed >= 0 && elapsed < 1800000) return false;
+        if (SyncGate.now() - lastManualStart < 15000 || (elapsed >= 0 && elapsed < 15000)) {
+            Toast.makeText(this, "请间隔 15 秒再同步", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        lastManualStart = SyncGate.now();
+        config.edit().putLong(stamp, System.currentTimeMillis()).apply();
+        final int generation = ++syncGeneration;
+        syncStage.setText(R.string.syncing_data);
+        syncStage.setVisibility(View.VISIBLE);
         syncButton.setEnabled(false);
         syncProgress.setVisibility(View.VISIBLE);
         statusText.setText(R.string.syncing_data);
         getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit()
                 .putBoolean("sync_mooc", moocCheck.isChecked())
                 .putBoolean("sync_yanhe", yanheCheck.isChecked())
-                .putBoolean("sync_zhiyuan", zhiyuanCheck.isChecked()).apply();
-        CookieManager manager = CookieManager.getInstance();
-        String moocCookie = manager.getCookie("https://www.icourse163.org/");
-        String yanheCookie = manager.getCookie("https://aita.yanhekt.cn/");
-        String zhiyuanCookie = manager.getCookie("https://zy-eclass.bit.edu.cn/");
-        if (TextUtils.isEmpty(moocCookie)) moocCookie = savedCookie(Platform.MOOC,
-                "icourse163.org");
-        if (TextUtils.isEmpty(yanheCookie)) yanheCookie = savedCookie(Platform.YANHE,
-                "yanhekt.cn");
-        if (TextUtils.isEmpty(zhiyuanCookie)) zhiyuanCookie = savedCookie(Platform.ZHIYUAN,
-                "zy-eclass.bit.edu.cn");
-        if (!moocCheck.isChecked()) moocCookie = null;
-        if (!yanheCheck.isChecked()) yanheCookie = null;
-        if (!zhiyuanCheck.isChecked()) zhiyuanCookie = null;
-        final String selectedMoocCookie = moocCookie;
-        final String selectedYanheCookie = yanheCookie;
-        final String selectedZhiyuanCookie = zhiyuanCookie;
-        if (syncFuture != null) syncFuture.cancel(true);
-        syncFuture = executor.submit(() -> {
-            String csrf = moocCsrfKey;
-            if (TextUtils.isEmpty(csrf)) {
-                try {
-                    String saved = vault.get(keyFor(syncAccount, Platform.MOOC));
-                    if (saved != null) csrf = new JSONObject(saved).optString("csrf_key");
-                } catch (Exception ignored) {
-                    // A corrupt/old snapshot is reported by the platform result below.
-                }
+                .apply();
+        final boolean includeMooc = moocCheck.isChecked();
+        final boolean includeYanhe = yanheCheck.isChecked();
+        final RadarSync.Result previous = lastResult;
+        Runnable syncWork = () -> {
+            String selectedMoocCookie = includeMooc ? savedCookie(syncAccount,
+                    Platform.MOOC, "icourse163.org") : null;
+            String selectedYanheCookie = includeYanhe ? savedCookie(syncAccount,
+                    Platform.YANHE, "yanhekt.cn") : null;
+            String selectedZhiyuanCookie = includeYanhe ? savedCookie(syncAccount,
+                    Platform.ZHIYUAN, "zy-eclass.bit.edu.cn") : null;
+            String csrf = "";
+            try {
+                String saved = vault.get(keyFor(syncAccount, Platform.MOOC));
+                if (saved != null) csrf = new JSONObject(saved).optString("csrf_key");
+            } catch (Exception ignored) { }
+            String alternate = null;
+            String freshCsrf = moocCsrfKey;
+            if (!protectedMode() && !TextUtils.isEmpty(selectedMoocCookie) && !TextUtils.isEmpty(freshCsrf)) {
+                String current = CookieManager.getInstance().getCookie(MOOC_CHECK);
+                if (!selectedMoocCookie.equals(current) || !freshCsrf.equals(csrf)) alternate = current;
             }
             RadarSync.Result result = RadarSync.run(selectedMoocCookie, csrf,
-                    selectedYanheCookie, selectedZhiyuanCookie, DESKTOP_USER_AGENT);
-            if (Thread.currentThread().isInterrupted()) return;
+                    selectedYanheCookie, selectedZhiyuanCookie, includeYanhe ? savedCdc(syncAccount) : null,
+                    DESKTOP_USER_AGENT, mobileUserAgent, previous, force, alternate, freshCsrf, stage -> runOnUiThread(() -> {
+                        if (!isDestroyed() && syncAccount.equals(activeAccount)
+                                && generation == syncGeneration) syncStage.setText(stage);
+                    }));
+            if (Thread.currentThread().isInterrupted() || generation != syncGeneration) return;
+            if (result.moocRecovered) try {
+                JSONObject payload = new JSONObject().put("platform","MOOC").put("saved_at",System.currentTimeMillis())
+                        .put("csrf_key",freshCsrf).put("cookies",new JSONObject().put(MOOC_CHECK,alternate));
+                vault.put(keyFor(syncAccount,Platform.MOOC),payload.toString());
+            } catch (Exception unavailable) { result.errors.add("MOOC 已恢复，本机凭据保存失败"); }
             result.savedAt = System.currentTimeMillis();
+            result.mode = (automatic ? "自动" : "手动") + result.mode + "同步"
+                    + (result.errors.isEmpty() && result.successfulPlatforms.containsAll(result.attemptedPlatforms)
+                    ? "" : "（部分更新）");
             updateVerificationFromSync(syncAccount, result);
-            clearExpiredAuthentication(result, syncAccount);
-            result.tasks.sort((a, b) -> a.due.compareTo(b.due));
+
+            if (Thread.currentThread().isInterrupted() || generation != syncGeneration || !syncAccount.equals(activeAccount)) return;
+            result.tasks.sort((a, b) -> a.effectiveDue().compareTo(b.effectiveDue()));
             int attempted = result.attemptedPlatforms.size();
             int succeeded = result.successfulPlatforms.size();
-            boolean usableResult = succeeded > 0 || !result.courses.isEmpty()
-                    || !result.tasks.isEmpty();
+            boolean usableResult = succeeded > 0;
             if (usableResult) synchronized (accountResults) {
                 accountResults.put(syncAccount, result);
             }
             if (usableResult) {
+                SyncProbe.baseline(previous, result);
                 saveResultCache(syncAccount, result);
             }
             final boolean hasUsableResult = usableResult;
             final int attemptedCount = attempted;
             final int succeededCount = succeeded;
             runOnUiThread(() -> {
-                syncButton.setEnabled(true);
-                syncProgress.setVisibility(View.GONE);
-                if (!syncAccount.equals(activeAccount)) return;
+                if (isDestroyed() || generation != syncGeneration || !syncAccount.equals(activeAccount)) return;
+                clearSyncProgress();
                 if (hasUsableResult) lastResult = result;
-                currentPlatform = null;
-                confirmButton.setVisibility(View.GONE);
+                if (currentPlatform == null) confirmButton.setVisibility(View.GONE);
                 updatePlatformLabels();
                 String message;
-                if (attemptedCount == 0) {
+                if (attemptedCount == 0 && result.errors.isEmpty()) {
                     message = "未找到已勾选平台的可用登录状态，数据未更新";
-                } else if (succeededCount == attemptedCount && result.errors.isEmpty()) {
+                } else if (succeededCount > 0 && succeededCount == attemptedCount && result.errors.isEmpty()) {
                     message = "同步成功：" + succeededCount + " 个平台，"
                             + result.courses.size() + " 门课程，" + result.tasks.size() + " 项任务";
                 } else if (succeededCount > 0) {
@@ -1460,23 +1691,45 @@ public final class MainActivity extends Activity {
                 } else {
                     message = "同步失败，已保留上次缓存";
                 }
-                if (!result.invalidPlatforms.isEmpty()) message += "；"
-                        + result.invalidPlatforms.size() + " 个平台登录已失效";
+                if (result.attemptedPlatforms.contains("CDC")) {
+                    if (!result.successfulPlatforms.contains("CDC"))
+                        message += "，新版读取失败，已尝试旧版";
+                    else if (selectedZhiyuanCookie == null)
+                        message += "，延河仅更新首页待办";
+                }
+                if (result.errors.stream().anyMatch(e -> e.contains("已恢复登录")))
+                    message += "，已恢复登录，请再次同步";
+                if (!result.invalidPlatforms.isEmpty()) {
+                    List<Platform> invalid = new ArrayList<>();
+                    for (Platform p : Platform.values()) if (result.invalidPlatforms.contains(p.name())) invalid.add(p);
+                    String[] names = invalid.stream().map(p -> p.title).toArray(String[]::new);
+                    message += "；请重新验证 " + String.join("、",names);
+                    if (currentPlatform==null && !invalid.isEmpty())
+                        new AlertDialog.Builder(this).setTitle("选择要重新认证的平台")
+                                .setItems(names,(d,i) -> requestLogin(invalid.get(i)))
+                                .setNegativeButton("稍后",null).show();
+                }
                 statusText.setText(message);
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-                if (hasUsableResult) {
+                if (hasUsableResult && currentPlatform == null) {
                     refreshVisibleSection();
-                    deadlineWindowShown = false;
-                    maybeShowDeadlineWindow();
+                    if (result.changes.isEmpty()) { if (result.invalidPlatforms.isEmpty()) maybeShowDeadlineWindow(); }
+                    else new AlertDialog.Builder(this)
+                            .setTitle(result.changes.size() + " 项截止时间变更")
+                            .setMessage(String.join("\n\n", result.changes))
+                            .setPositiveButton("知道了", null).show();
                 }
             });
-        });
+        };
+        syncFuture = executor.submit(vault.scoped(access,SyncProbe.wrap(syncWork, automatic)));
+        return true;
     }
 
     private boolean hasSavedAuthentication() {
         return (moocCheck.isChecked() && vault.contains(key(Platform.MOOC)))
+                || (yanheCheck.isChecked() && vault.contains(key(Platform.CDC)))
                 || (yanheCheck.isChecked() && vault.contains(key(Platform.YANHE)))
-                || (zhiyuanCheck.isChecked() && vault.contains(key(Platform.ZHIYUAN)));
+                || (yanheCheck.isChecked() && vault.contains(key(Platform.ZHIYUAN)));
     }
 
     private void maybeShowDeadlineWindow() {
@@ -1486,14 +1739,14 @@ public final class MainActivity extends Activity {
         Instant limit = now.plusSeconds(48L * 60L * 60L);
         java.util.List<RadarSync.Task> upcoming = new java.util.ArrayList<>();
         for (RadarSync.Task task : lastResult.tasks) {
-            if (task.completed) continue;
-            Instant due = parseDeadline(task.due);
+            if (task.done() || task.ignored) continue;
+            Instant due = parseDeadline(task.effectiveDue());
             if (due != null && !due.isBefore(now) && !due.isAfter(limit)) upcoming.add(task);
         }
         if (upcoming.isEmpty()) return;
         upcoming.sort((left, right) -> {
-            Instant a = parseDeadline(left.due);
-            Instant b = parseDeadline(right.due);
+            Instant a = parseDeadline(left.effectiveDue());
+            Instant b = parseDeadline(right.effectiveDue());
             return a == null ? 1 : b == null ? -1 : a.compareTo(b);
         });
         LinearLayout content = new LinearLayout(this);
@@ -1539,11 +1792,11 @@ public final class MainActivity extends Activity {
         try {
             return LocalDateTime.parse(value.replace(' ', 'T'),
                     DateTimeFormatter.ISO_LOCAL_DATE_TIME)
-                    .atZone(ZoneId.systemDefault()).toInstant();
+                    .atZone(ZoneId.of("Asia/Shanghai")).toInstant();
         } catch (Exception ignored) { }
         try {
             return LocalDate.parse(value.substring(0, Math.min(10, value.length())))
-                    .atTime(23, 59).atZone(ZoneId.systemDefault()).toInstant();
+                    .atTime(23, 59).atZone(ZoneId.of("Asia/Shanghai")).toInstant();
         } catch (Exception ignored) { return null; }
     }
 
@@ -1551,7 +1804,64 @@ public final class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    private void editTask(String key, String action) {
+        if (currentPlatform != null || lastResult == null || !"tasks".equals(currentSection)
+                || webView.getUrl() == null || !webView.getUrl().startsWith("https://ddlradar.local/")) return;
+        if (syncFuture != null && !syncFuture.isDone()) {
+            Toast.makeText(this, "请在同步结束后再操作", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        for (RadarSync.Task t : lastResult.tasks) {
+            if (!digest(t.localKey).substring(0,12).equals(key)) continue;
+            if ("pick".equals(action)) {
+                String owner = activeAccount;
+                java.time.LocalDateTime now = java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai"));
+                new android.app.DatePickerDialog(this, (v,y,m,d) ->
+                    new android.app.TimePickerDialog(this, (w,h,min) -> {
+                        if (owner.equals(activeAccount)) editTask(key, String.format(Locale.ROOT,
+                                "%04d-%02d-%02d %02d:%02d",y,m+1,d,h,min));
+                    }, 23, 59, true).show(), now.getYear(),now.getMonthValue()-1,now.getDayOfMonth()).show();
+                return;
+            }
+            if ("ignore".equals(action)) t.ignored = !t.ignored;
+            else if ("complete".equals(action) || "undo".equals(action)) t.marked = "complete".equals(action);
+            else if ("done".equals(action)) t.marked = !t.marked;
+            else if ("reset".equals(action)) t.manual = "";
+            else if (action.matches("[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}") && parseDeadline(action)!=null)
+                t.manual = action;
+            else return;
+            lastResult.tasks.sort((a,b) -> a.effectiveDue().compareTo(b.effectiveDue()));
+            saveResultCache(activeAccount,lastResult);
+            showTasks();
+            return;
+        }
+    }
+
+    Runnable debugOperation(javax.crypto.SecretKey access,Runnable work) {
+        return vault.scoped(access,work);
+    }
+
     private final class LocalStateBridge {
+        private String noteKey(String id) {
+            if (currentPlatform != null || id==null || !id.matches("[0-9a-f]{12}")) throw new SecurityException();
+            return "note_" + accountId(activeAccount) + "_" + id;
+        }
+        @JavascriptInterface public String readNote(String id) {
+            try { return vault.get(noteKey(id)); } catch (Exception unavailable) { return null; }
+        }
+        @JavascriptInterface public boolean saveNote(String id,String value) {
+            try {
+                String key = noteKey(id);
+                if (value==null) return false;
+                if (value.isEmpty()) vault.remove(key);
+                else vault.put(key,value);
+                return true;
+            } catch (Exception unavailable) { return false; }
+        }
+        @JavascriptInterface public void edit(String key, String action) {
+            if (key != null && action != null) runOnUiThread(() -> editTask(key, action));
+        }
+
         @JavascriptInterface
         public void setPriority(String taskKey, String priority) {
             if (taskKey == null || !taskKey.matches("[0-9a-f]{12}")
@@ -1596,7 +1906,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void showMaterialCenter() {
+    private void showMaterialCenter(javax.crypto.SecretKey access) {
         closeDrawer();
         materialCenterMode = true;
         currentPlatform = null;
@@ -1611,7 +1921,7 @@ public final class MainActivity extends Activity {
                         + "<button class='back' onclick='DDLNative.closeMaterials()'>‹ 返回主页面</button>"
                         + "<div class='card'>正在读取课程资料…</div></body></html>",
                 "text/html", "UTF-8", null);
-        loadMaterialCatalog();
+        loadMaterialCatalog(access);
     }
 
     private void leaveMaterialCenter() {
@@ -1623,9 +1933,9 @@ public final class MainActivity extends Activity {
         refreshVisibleSection();
     }
 
-    private void loadMaterialCatalog() {
+    private void loadMaterialCatalog(javax.crypto.SecretKey access) {
         final String account = activeAccount;
-        executor.execute(() -> {
+        executor.execute(vault.scoped(access,() -> {
             JSONArray all = new JSONArray();
             List<String> errors = new ArrayList<>();
             try {
@@ -1648,7 +1958,7 @@ public final class MainActivity extends Activity {
                             all.put(item);
                         }
                     } catch (Exception error) {
-                        errors.add(course.name + "：" + error.getMessage());
+                        errors.add(course.name + "：" + safeFailure(error));
                     }
                 }
                 synchronized (materialCatalog) {
@@ -1670,11 +1980,11 @@ public final class MainActivity extends Activity {
                     webView.loadDataWithBaseURL("https://ddlradar.local/",
                             pageStart("课程资料下载")
                                     + "<button class='back' onclick='DDLNative.closeMaterials()'>‹ 返回主页面</button>"
-                                    + "<div class='card error'>" + escape(error.getMessage())
+                                    + "<div class='card error'>" + escape(safeFailure(error))
                                     + "</div></body></html>", "text/html", "UTF-8", null);
                 });
             }
-        });
+        }));
     }
 
     private void chooseMaterialFolder(JSONArray items, String label) {
@@ -1698,7 +2008,7 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "找不到该课程，请重新同步", Toast.LENGTH_LONG).show();
             return;
         }
-        if (TextUtils.isEmpty(savedCookie(Platform.ZHIYUAN, "zy-eclass.bit.edu.cn"))) {
+        if (!vault.contains(key(Platform.ZHIYUAN))) {
             Toast.makeText(this, "请先完成智园课堂认证", Toast.LENGTH_LONG).show();
             return;
         }
@@ -1755,7 +2065,7 @@ public final class MainActivity extends Activity {
         if (TextUtils.isEmpty(courseId)) return;
         final String account = activeAccount;
         statusText.setText("正在读取「" + courseName + "」的课程资料…");
-        executor.execute(() -> {
+        authorize("下载课程资料", access -> executor.execute(vault.scoped(access,() -> {
             int downloaded = 0;
             int failed = 0;
             try {
@@ -1789,18 +2099,18 @@ public final class MainActivity extends Activity {
             } catch (Exception error) {
                 runOnUiThread(() -> {
                     if (!account.equals(activeAccount)) return;
-                    String message = "课程资料下载失败：" + error.getMessage();
+                    String message = "课程资料下载失败：" + safeFailure(error);
                     statusText.setText(message);
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show();
                 });
             }
-        });
+        })));
     }
 
     private void downloadMaterialItems(Uri folder, JSONArray materials, String label) {
         final String account = activeAccount;
         statusText.setText("正在下载" + label + "…");
-        executor.execute(() -> {
+        authorize("下载课程资料", access -> executor.execute(vault.scoped(access,() -> {
             int downloaded = 0;
             int failed = 0;
             String cookie = savedCookie(account, Platform.ZHIYUAN,
@@ -1834,7 +2144,7 @@ public final class MainActivity extends Activity {
                 statusText.setText(message);
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show();
             });
-        });
+        })));
     }
 
     private JSONArray fetchMaterialCatalog(String courseId, String cookie) throws Exception {
@@ -1875,6 +2185,7 @@ public final class MainActivity extends Activity {
         HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(25_000);
+        connection.setInstanceFollowRedirects(false);
         connection.setRequestProperty("Accept", "application/json,text/plain,*/*");
         connection.setRequestProperty("Cookie", cookie);
         connection.setRequestProperty("User-Agent", DESKTOP_USER_AGENT);
@@ -1882,11 +2193,38 @@ public final class MainActivity extends Activity {
         String body = readAtMost(status >= 400 ? connection.getErrorStream()
                 : connection.getInputStream(), 2_000_000);
         connection.disconnect();
-        if (status == 401 || status == 403) {
-            throw new IllegalStateException("智园登录状态已失效");
-        }
+        if (status == 401) throw new IllegalStateException("AUTH_REQUIRED HTTP 401");
         if (status < 200 || status >= 300) throw new IllegalStateException("HTTP " + status);
         return new JSONObject(body);
+    }
+
+    private static HttpURLConnection materialConnection(String referenceId,String cookie) throws Exception {
+        if (!referenceId.matches("[A-Za-z0-9_-]+")) throw new IllegalArgumentException();
+        URL url = new URL("https://zy-eclass.bit.edu.cn/api/uploads/reference/" + referenceId + "/blob");
+        for (int hop=0; hop<5; hop++) {
+            if (!"https".equals(url.getProtocol()) || url.getUserInfo()!=null) throw new java.io.IOException();
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(15_000);
+            connection.setReadTimeout(60_000);
+            if ("zy-eclass.bit.edu.cn".equalsIgnoreCase(url.getHost()) &&
+                    (url.getPort()==-1 || url.getPort()==443)) connection.setRequestProperty("Cookie",cookie);
+            connection.setRequestProperty("User-Agent", DESKTOP_USER_AGENT);
+            boolean keep = false;
+            try {
+                int status = connection.getResponseCode();
+                if (status>=200 && status<300) {
+                    if (String.valueOf(connection.getContentType()).startsWith("text/html") && connection.getHeaderField("Content-Disposition")==null)
+                        throw new IllegalStateException("AUTH_REQUIRED");
+                    keep = true;
+                    return connection;
+                }
+                String location = connection.getHeaderField("Location");
+                if (status<300 || status>=400 || location==null) throw new IllegalStateException("HTTP "+status);
+                url = new URL(url,location);
+            } finally { if (!keep) connection.disconnect(); }
+        }
+        throw new java.io.IOException();
     }
 
     private void downloadMaterialFile(Uri tree, String referenceId, String name,
@@ -1914,18 +2252,12 @@ public final class MainActivity extends Activity {
                     getContentResolver(), parent, mime, safeName);
         }
         if (target == null) throw new IllegalStateException("无法创建文件");
-        HttpURLConnection connection = (HttpURLConnection) new URL(
-                "https://zy-eclass.bit.edu.cn/api/uploads/reference/" + referenceId + "/blob")
-                .openConnection();
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(60_000);
-        connection.setRequestProperty("Cookie", cookie);
-        connection.setRequestProperty("User-Agent", DESKTOP_USER_AGENT);
-        int status = connection.getResponseCode();
-        if (status < 200 || status >= 300) {
-            connection.disconnect();
-            getContentResolver().delete(target, null, null);
-            throw new IllegalStateException("HTTP " + status);
+        HttpURLConnection connection;
+        try {
+            connection = materialConnection(referenceId,cookie);
+        } catch (Exception failure) {
+            getContentResolver().delete(target,null,null);
+            throw failure;
         }
         boolean complete = false;
         try (InputStream input = connection.getInputStream();
@@ -1973,6 +2305,15 @@ public final class MainActivity extends Activity {
         return "";
     }
 
+    private RadarSync.CdcSession savedCdc(String account) {
+        try {
+            String saved = vault.get(keyFor(account, Platform.CDC));
+            if (saved == null) return null;
+            JSONObject cookies = new JSONObject(saved).getJSONObject("cookies");
+            return new RadarSync.CdcSession(cookies.getString(CdcData.HOME), cookies.getString(CdcData.COURSES));
+        } catch (Exception ignored) { return null; }
+    }
+
     private String savedCookie(Platform platform, String hostPart) {
         return savedCookie(activeAccount, platform, hostPart);
     }
@@ -1983,11 +2324,14 @@ public final class MainActivity extends Activity {
             if (saved == null) return null;
             JSONObject cookies = new JSONObject(saved).optJSONObject("cookies");
             if (cookies == null) return null;
+            if (cookies.has(platform.checkUrl)) {
+                return cookies.optString(platform.checkUrl, null);
+            }
             String best = null;
             java.util.Iterator<String> urls = cookies.keys();
             while (urls.hasNext()) {
                 String url = urls.next();
-                if (!url.contains(hostPart)) continue;
+                if (!Uri.parse(platform.checkUrl).getHost().equals(Uri.parse(url).getHost())) continue;
                 String value = cookies.optString(url, null);
                 if (!TextUtils.isEmpty(value) && (best == null || value.length() > best.length())) {
                     best = value;
@@ -1999,67 +2343,89 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean verifiedToday(String key) {
+        return TaskDelta.today().equals(getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
+                .getString("verified_" + key, ""));
+    }
+
+    private void markVerified(String key) {
+        unverifiedSessions.remove(key);
+        getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit()
+                .putString("verified_" + key, TaskDelta.today()).apply();
+    }
+
+    private void verify(Platform platform, String cookie, String csrf) throws Exception {
+        if (platform == Platform.MOOC) {
+            if (TextUtils.isEmpty(csrf)) throw new IllegalStateException("请确认 MOOC 登录");
+            RadarSync.validateMooc(cookie, csrf, DESKTOP_USER_AGENT);
+        } else if (platform == Platform.YANHE) {
+            RadarSync.yanhePage(1, 1, cookie, mobileUserAgent);
+        } else if (platform == Platform.ZHIYUAN) RadarSync.todos(cookie, DESKTOP_USER_AGENT);
+        else throw new IllegalStateException("请通过新版延河确认登录");
+    }
+
+    private boolean recoverSession(String account, Platform platform) {
+        if (!account.equals(activeAccount) || cookieRestoreInProgress) return false;
+        try {
+            Map<String,String> current = cookiesFor(platform);
+            String cookie = current.get(platform.checkUrl);
+            if (TextUtils.isEmpty(cookie)) return false;
+            String key = keyFor(account, platform);
+            String saved = vault.get(key);
+            String csrf = moocCsrfKey;
+            if (platform == Platform.MOOC && TextUtils.isEmpty(csrf) && saved != null)
+                csrf = new JSONObject(saved).optString("csrf_key");
+            if (platform == Platform.CDC) return false;
+            verify(platform, cookie, csrf);
+            if (!account.equals(activeAccount) || cookieRestoreInProgress) return false;
+            JSONObject updated = new JSONObject().put("platform", platform.name())
+                    .put("saved_at", System.currentTimeMillis()).put("cookies", new JSONObject(current));
+            if (platform == Platform.MOOC) updated.put("csrf_key", csrf);
+            vault.put(key, updated.toString());
+            markVerified(key);
+            return true;
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
     private void validateSavedSessions() {
+        if (protectedMode()) return;
         final String account = activeAccount;
         executor.execute(() -> {
-            boolean changed = false;
             for (Platform platform : Platform.values()) {
-                if (!vault.contains(keyFor(account, platform))) continue;
-                String host = platform == Platform.MOOC ? "icourse163.org"
-                        : platform == Platform.YANHE ? "yanhekt.cn" : "zy-eclass.bit.edu.cn";
-                String cookie = savedCookie(account, platform, host);
-                if (TextUtils.isEmpty(cookie)) continue;
+                String key = keyFor(account, platform);
+                // The first CDC sync itself verifies both endpoints.
+                if (platform == Platform.CDC || !vault.contains(key) || verifiedToday(key)) continue;
                 try {
-                    boolean valid;
-                    if (platform == Platform.MOOC) {
-                        String saved = vault.get(keyFor(account, platform));
-                        String csrf = saved == null ? "" : new JSONObject(saved).optString("csrf_key");
-                        if (TextUtils.isEmpty(csrf)) {
-                            valid = false;
-                        } else {
-                            validateMoocSession(cookie, csrf);
-                            valid = true;
-                        }
-                    } else {
-                        valid = request(platform.checkUrl, cookie).ok;
-                    }
-                    if (!valid) {
-                        vault.remove(keyFor(account, platform));
-                        unverifiedSessions.remove(keyFor(account, platform));
-                        changed = true;
-                    } else if (unverifiedSessions.remove(keyFor(account, platform))) {
-                        changed = true;
-                    }
+                    String host = Uri.parse(platform.checkUrl).getHost();
+                    String cookie = savedCookie(account, platform, host);
+                    if (TextUtils.isEmpty(cookie)) continue;
+                    verify(platform, cookie, new JSONObject(vault.get(key)).optString("csrf_key"));
+                    markVerified(key);
                 } catch (Exception error) {
-                    String message = error.getMessage() == null ? "" : error.getMessage();
-                    if (message.contains("登录状态已失效")
-                            || message.contains("拒绝访问")
-                            || message.contains("HTTP 401")
-                            || message.contains("HTTP 403")) {
-                        vault.remove(keyFor(account, platform));
-                        unverifiedSessions.remove(keyFor(account, platform));
-                        changed = true;
-                    }
-                    // Network failures retain the snapshot but keep it unverified.
+                    forgetDay(key);
+                    if (RadarSync.isAuthenticationFailure(error))
+                        recoverSession(account, platform);
                 }
             }
-            boolean stateChanged = changed;
             runOnUiThread(() -> {
-                if (stateChanged && account.equals(activeAccount)) updatePlatformLabels();
+                if (account.equals(activeAccount)) updatePlatformLabels();
             });
         });
     }
 
     private void updateVerificationFromSync(String account, RadarSync.Result result) {
         for (Platform platform : Platform.values()) {
-            String apiName = platform.name();
-            String sessionKey = keyFor(account, platform);
-            if (result.successfulPlatforms.contains(apiName)) {
-                unverifiedSessions.remove(sessionKey);
-            } else if (result.attemptedPlatforms.contains(apiName)
-                    && !result.invalidPlatforms.contains(apiName)
-                    && vault.contains(sessionKey)) {
-                unverifiedSessions.add(sessionKey);
+            String key = keyFor(account, platform);
+            if (result.successfulPlatforms.contains(platform.name()) && !result.invalidPlatforms.contains(platform.name())) markVerified(key);
+            else if (result.attemptedPlatforms.contains(platform.name())) {
+                forgetDay(key);
+                if (platform != Platform.MOOC && !protectedMode() && result.invalidPlatforms.contains(platform.name())
+                        && recoverSession(account, platform)) {
+                    result.invalidPlatforms.remove(platform.name());
+                    result.errors.add(platform.title + "已恢复登录，请重新同步");
+                }
             }
         }
     }
@@ -2068,6 +2434,13 @@ public final class MainActivity extends Activity {
         try {
             JSONObject root = new JSONObject();
             root.put("saved_at", result.savedAt > 0 ? result.savedAt : System.currentTimeMillis());
+            root.put("catalog_day", result.catalogDay).put("catalog_term", result.selectedTerm)
+                    .put("term_option", result.termOption).put("cdc_user", result.cdcUser)
+                    .put("catalog_session", result.catalogSession);
+            root.put("full_day", result.fullDay).put("week", result.weekDay)
+                    .put("head",new JSONArray(result.head)).put("targets",new JSONArray(result.targets))
+                    .put("checked", new JSONObject(result.checked))
+                    .put("feed", new JSONObject(result.feed));
             JSONArray courses = new JSONArray();
             for (RadarSync.Course course : result.courses) {
                 courses.put(new JSONObject().put("platform", course.platform)
@@ -2081,25 +2454,51 @@ public final class MainActivity extends Activity {
                         .put("course", task.course)
                         .put("title", task.title).put("type", task.type)
                         .put("due", task.due).put("completed", task.completed)
-                        .put("details", task.details));
+                        .put("manual",task.manual).put("ignored",task.ignored).put("notice",task.notice)
+                        .put("marked",task.marked).put("details", task.details).put("cid", task.courseId)
+                        .put("tid", task.id).put("local_key", task.localKey));
             }
             root.put("courses", courses).put("tasks", tasks);
+            root.put("sync_mode", result.mode);
+            SyncProbe.save(result, root);
+            vault.put("tasks_" + accountId(account), root.toString());
             getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit()
-                    .putString("result_cache_" + accountId(account), root.toString()).apply();
+                    .remove("result_cache_" + accountId(account)).apply();
         } catch (Exception ignored) {
-            // A failed cache write must not invalidate freshly synchronized in-memory data.
+            runOnUiThread(() -> {
+                if (account.equals(activeAccount)) Toast.makeText(this,
+                        "本地加密保存失败，本次修改仅在内存中保留", Toast.LENGTH_LONG).show();
+            });
         }
     }
 
     private RadarSync.Result loadResultCache(String account) {
-        String saved = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
+        String saved;
+        try { saved = vault.get("tasks_" + accountId(account)); }
+        catch (Exception unavailable) { cacheUnreadable = true; return null; }
+        boolean migrate = saved == null;
+        if (migrate) saved = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
                 .getString("result_cache_" + accountId(account), null);
         if (saved == null) return null;
         try {
             JSONObject root = new JSONObject(saved);
             RadarSync.Result result = new RadarSync.Result();
             result.savedAt = root.optLong("saved_at");
-            JSONArray courses = root.optJSONArray("courses");
+            result.mode = root.optString("sync_mode", "");
+            SyncProbe.restore(result, root);
+            result.catalogDay = root.optString("catalog_day");
+            result.selectedTerm = root.optString("catalog_term");
+            result.termOption = root.optString("term_option");
+            result.cdcUser = root.optString("cdc_user");
+            result.catalogSession = root.optString("catalog_session");
+            result.fullDay = root.optString("full_day");
+            result.weekDay = root.optString("week");
+            JSONArray head = root.optJSONArray("head"), targets = root.optJSONArray("targets");
+            for (int i=0; head!=null && i<head.length(); i++) result.head.add(head.getString(i));
+            for (int i=0; targets!=null && i<targets.length(); i++) result.targets.add(targets.getString(i));
+            restoreMap(root.optJSONObject("checked"), result.checked);
+            restoreMap(root.optJSONObject("feed"), result.feed);
+            JSONArray courses = root.getJSONArray("courses");
             for (int i = 0; courses != null && i < courses.length(); i++) {
                 JSONObject item = courses.optJSONObject(i);
                 if (item == null) continue;
@@ -2108,7 +2507,7 @@ public final class MainActivity extends Activity {
                         item.optString("school"), item.optLong("term_id"),
                         item.optString("url"), item.optString("remote_id")));
             }
-            JSONArray tasks = root.optJSONArray("tasks");
+            JSONArray tasks = root.getJSONArray("tasks");
             for (int i = 0; tasks != null && i < tasks.length(); i++) {
                 JSONObject item = tasks.optJSONObject(i);
                 if (item == null) continue;
@@ -2120,12 +2519,18 @@ public final class MainActivity extends Activity {
                 result.tasks.add(new RadarSync.Task(platform, courseName,
                         item.optString("title"), item.optString("type"),
                         item.optString("due"), item.optBoolean("completed"),
-                        item.optString("details")));
+                        item.optString("details"), item.optString("cid"), item.optString("tid")));
+                RadarSync.Task restored = result.tasks.get(result.tasks.size() - 1);
+                restored.manual = item.optString("manual");
+                restored.ignored = item.optBoolean("ignored");
+                restored.marked = item.optBoolean("marked");
+                restored.notice = item.optBoolean("notice");
+                restored.localKey = item.optString("local_key", restored.localKey);
             }
+            if (migrate) saveResultCache(account,result);
             return result;
         } catch (Exception error) {
-            getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit()
-                    .remove("result_cache_" + accountId(account)).apply();
+            cacheUnreadable = true;
             return null;
         }
     }
@@ -2140,19 +2545,8 @@ public final class MainActivity extends Activity {
         return "平台未标注";
     }
 
-    private void clearExpiredAuthentication(RadarSync.Result result, String account) {
-        if (result.invalidPlatforms.contains("MOOC")) {
-            vault.remove(keyFor(account, Platform.MOOC));
-            unverifiedSessions.remove(keyFor(account, Platform.MOOC));
-        }
-        if (result.invalidPlatforms.contains("YANHE")) {
-            vault.remove(keyFor(account, Platform.YANHE));
-            unverifiedSessions.remove(keyFor(account, Platform.YANHE));
-        }
-        if (result.invalidPlatforms.contains("ZHIYUAN")) {
-            vault.remove(keyFor(account, Platform.ZHIYUAN));
-            unverifiedSessions.remove(keyFor(account, Platform.ZHIYUAN));
-        }
+    private static void restoreMap(JSONObject data, Map<String,String> map) {
+        if (data != null) data.keys().forEachRemaining(k -> map.put(k, data.optString(k)));
     }
 
     private void showTasks() {
@@ -2214,7 +2608,7 @@ public final class MainActivity extends Activity {
     }
 
     private static String pageStart(String title) {
-        return "<!doctype html><html><head><meta charset='utf-8'>"
+        return "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">"
                 + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                 + "<style>*{box-sizing:border-box}body{margin:0;padding:22px 18px 36px;font:15px/1.5 system-ui;"
                 + "color:#18202b;background:#f4f6f8}h1{font-size:26px;letter-spacing:-.5px;margin:5px 0 20px}h2{font-size:17px;margin:24px 2px 10px}"
@@ -2254,10 +2648,15 @@ public final class MainActivity extends Activity {
         html.append("<details class='tree task-root' open><summary><h2>未完成</h2></summary>");
         appendTaskGroup(html, "作业", result.tasks, "assignment", "pending", null);
         appendTaskGroup(html, "测验与考试", result.tasks, "test", "pending", null);
+        appendTaskGroup(html, "待确认 · 无截止时间", result.tasks, "all", "undated", null);
         html.append("</details><details class='tree task-root' open><summary><h2>已逾期</h2></summary>");
         appendTaskGroup(html, "全部类型", result.tasks, "all", "overdue", null);
         html.append("</details><details class='tree task-root'><summary><h2>已完成</h2></summary>");
         appendTaskGroup(html, "全部类型", result.tasks, "all", "completed", null);
+        if (result.tasks.stream().anyMatch(t -> t.ignored)) {
+            html.append("</details><details class='tree task-root'><summary><h2>已忽略</h2></summary>");
+            appendTaskGroup(html, "可恢复", result.tasks, "all", "ignored", null);
+        }
         html.append("</details></section><section class='task-view platform-view'>");
         LinkedHashSet<String> platforms = new LinkedHashSet<>();
         for (String preferred : new String[]{"MOOC", "延河课堂", "智园课堂", "平台未标注"}) {
@@ -2269,8 +2668,10 @@ public final class MainActivity extends Activity {
                     .append(escape(platform)).append("</h2></summary>");
             appendTaskGroup(html, "未完成 · 作业", result.tasks, "assignment", "pending", platform);
             appendTaskGroup(html, "未完成 · 测验与考试", result.tasks, "test", "pending", platform);
+            appendTaskGroup(html, "待确认 · 无截止时间", result.tasks, "all", "undated", platform);
             appendTaskGroup(html, "已逾期", result.tasks, "all", "overdue", platform);
             appendTaskGroup(html, "已完成", result.tasks, "all", "completed", platform);
+            appendTaskGroup(html, "已忽略 · 可恢复", result.tasks, "all", "ignored", platform);
             html.append("</details>");
         }
         html.append("</section>");
@@ -2282,49 +2683,76 @@ public final class MainActivity extends Activity {
         html.append("<script>const rank={red:0,yellow:1,green:2,blue:3},ns='a:")
                 .append(escape(accountNamespace)).append(":';"
                 + "function sk(k){return ns+k}function taskView(v){document.body.classList.remove('view-time','view-platform','all-tasks');document.body.classList.add(v==='platform'?'view-platform':(v==='all'?'all-tasks':'view-time'));document.querySelectorAll('.task-root,.task-category').forEach(e=>{if(v==='all')e.open=true});localStorage.setItem(sk('task-view'),v)}"
-                + "function reorder(){document.querySelectorAll('.taskgroup').forEach(g=>[...g.querySelectorAll('[data-key]')].sort((a,b)=>rank[a.dataset.priority]-rank[b.dataset.priority]).forEach(e=>g.appendChild(e)))}"
-                + "document.querySelectorAll('[data-key]').forEach(e=>{let p=localStorage.getItem(sk('urgency:'+e.dataset.key))||'blue';e.dataset.priority=p;e.classList.add('p-'+p);let n=e.querySelector('textarea');n.value=localStorage.getItem(sk('note:'+e.dataset.key))||n.value;let s=localStorage.getItem(sk('state:'+e.dataset.key));if(s){e.querySelector('select').value=s;moveState(e,s)}});reorder();"
+                + "function reorder(){document.querySelectorAll('.taskgroup').forEach(g=>{let cards=[...g.querySelectorAll('[data-key]')];cards.sort((a,b)=>rank[a.dataset.priority]-rank[b.dataset.priority]).forEach(e=>g.appendChild(e));let empty=g.querySelector('.card.meta');if(empty)empty.hidden=cards.length>0;if(g.dataset.state==='undated')g.closest('details').hidden=!cards.length})}"
+                + "document.querySelectorAll('[data-key]').forEach(e=>{let p=localStorage.getItem(sk('urgency:'+e.dataset.key))||'blue';e.dataset.priority=p;e.classList.add('p-'+p);let n=e.querySelector('textarea');let id=e.dataset.key,nk=sk('note:'+id),old=localStorage.getItem(nk),saved=DDLNative.readNote(id);n.value=saved!=null?saved:(old||'');if(old!==null&&(saved!==null||DDLNative.saveNote(id,old)))localStorage.removeItem(nk);let s=localStorage.getItem(sk('state:'+e.dataset.key));if(s&&e.querySelector('select')){e.querySelector('select').value=s;moveState(e,s)}});reorder();"
                 + "function urgency(ev,k,p){ev.preventDefault();ev.stopPropagation();document.querySelectorAll('[data-key=\"'+k+'\"]').forEach(e=>{e.classList.remove('p-red','p-yellow','p-green','p-blue');e.classList.add('p-'+p);e.dataset.priority=p});localStorage.setItem(sk('urgency:'+k),p);if(window.DDLNative)DDLNative.setPriority(k,p);reorder()}"
-                + "function note(k,v){localStorage.setItem(sk('note:'+k),v);document.querySelectorAll('[data-key=\"'+k+'\"] textarea').forEach(n=>{if(n.value!==v)n.value=v})}function moveState(e,v){let st=v==='已完成'?'completed':(e.dataset.overdue==='true'?'overdue':'pending'),root=e.closest('.platform-view'),sel='.taskgroup[data-state=\"'+st+'\"]'+(st==='pending'?'[data-kind=\"'+e.dataset.kind+'\"]':'')+(root?'[data-platform=\"'+e.dataset.platform+'\"]':'');let g=(root||document.querySelector('.time-view')).querySelector(sel);if(g)g.appendChild(e)}function state(k,v){localStorage.setItem(sk('state:'+k),v);document.querySelectorAll('[data-key=\"'+k+'\"]').forEach(e=>{e.querySelector('select').value=v;moveState(e,v)});reorder()}let tv=localStorage.getItem(sk('task-view'))||'time';if(!['time','platform','all'].includes(tv))tv='time';document.getElementById('taskView').value=tv;taskView(tv)</script>");
+                + "function note(k,v){if(DDLNative.saveNote(k,v))localStorage.removeItem(sk('note:'+k));else alert('备注未保存，请稍后重试');document.querySelectorAll('[data-key=\"'+k+'\"] textarea').forEach(n=>{if(n.value!==v)n.value=v})}function moveState(e,v){let st=v==='已完成'?'completed':(e.dataset.undated==='true'?'undated':e.dataset.overdue==='true'?'overdue':'pending'),root=e.closest('.platform-view'),sel='.taskgroup[data-state=\"'+st+'\"]'+(st==='pending'?'[data-kind=\"'+e.dataset.kind+'\"]':'')+(root?'[data-platform=\"'+e.dataset.platform+'\"]':'');let g=(root||document.querySelector('.time-view')).querySelector(sel);if(g)g.appendChild(e)}function state(k,v){if(window.DDLNative){localStorage.removeItem(sk('state:'+k));DDLNative.edit(k,v==='已完成'?'complete':'undo');return}localStorage.setItem(sk('state:'+k),v);document.querySelectorAll('[data-key=\"'+k+'\"]').forEach(e=>{e.querySelector('select').value=v;moveState(e,v)});reorder()}let tv=localStorage.getItem(sk('task-view'))||'time';if(!['time','platform','all'].includes(tv))tv='time';document.getElementById('taskView').value=tv;taskView(tv)</script>");
         return html.append("</body></html>").toString();
     }
 
     private static void appendTaskGroup(StringBuilder html, String title,
                                         java.util.List<RadarSync.Task> tasks,
                                         String kind, String state, String platformFilter) {
-        String today = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
+        String today = TaskDelta.today();
+        if ("undated".equals(state) && tasks.stream().noneMatch(t -> t.undated()
+                && (platformFilter == null || platformFilter.equals(t.platform)))) return;
+        int cardCount = 0;
         boolean wroteTitle = false;
         StringBuilder cards = new StringBuilder();
         for (RadarSync.Task task : tasks) {
             if (platformFilter != null && !platformFilter.equals(task.platform)) continue;
-            boolean isOverdue = task.due.length() >= 10 && task.due.substring(0, 10).compareTo(today) < 0;
+            if (task.ignored != "ignored".equals(state)) continue;
+            boolean isOverdue = task.effectiveDue().length() >= 10 && task.effectiveDue().substring(0, 10).compareTo(today) < 0;
             boolean isAssignment = task.type.contains("作业");
             boolean typeMatches = "all".equals(kind) || ("assignment".equals(kind) == isAssignment);
-            boolean stateMatches = "completed".equals(state) ? task.completed
-                    : "overdue".equals(state) ? (!task.completed && isOverdue)
-                    : (!task.completed && !isOverdue);
+            boolean stateMatches = task.ignored ? true : "completed".equals(state) ? task.done()
+                    : "overdue".equals(state) ? (!task.done() && isOverdue)
+                    : "undated".equals(state) ? !task.done() && task.effectiveDue().isEmpty()
+                    : (!task.done() && !isOverdue && !task.effectiveDue().isEmpty());
             if (!stateMatches || !typeMatches) continue;
+            cardCount++;
             wroteTitle = true;
-            String key = digest(task.course + "|" + task.title + "|" + task.due).substring(0, 12);
+            String key = digest(task.localKey).substring(0, 12);
             cards.append("<details class='card' data-key='").append(key)
                     .append("' data-priority='blue' data-kind='").append(isAssignment ? "assignment" : "test")
                     .append("' data-platform='").append(escape(task.platform))
+                    .append("' data-undated='").append(task.effectiveDue().isEmpty())
                     .append("' data-overdue='").append(isOverdue).append("'><summary><span class='tag'>")
                     .append(escape(task.type)).append("</span> ").append(escape(task.title))
                     .append("<div class='meta'>").append(escape(task.course));
-            if (!TextUtils.isEmpty(task.due)) cards.append(" · 截止 ").append(escape(task.due));
-            cards.append("</div></summary><div class='detail'>")
+            if (!TextUtils.isEmpty(task.effectiveDue())) cards.append(" · 截止 ").append(escape(task.effectiveDue()));
+            else cards.append(" · 截止时间未设置");
+            if (task.notice) cards.append(task.marked ? " · 消息发现，已标记完成" : " · 消息发现，状态待确认");
+            if (!task.manual.isEmpty()) cards.append("（手动）");
+            if (task.ignored) cards.append(" · 已忽略");
+            cards.append("</div></summary><div class='detail'>");
+            String edit = "<button style='padding:8px;margin:4px' onclick=\"DDLNative.edit('" + key + "','";
+            cards.append(edit).append("ignore')\">").append(task.ignored ? "恢复" : "忽略").append("</button>");
+            if (!task.ignored) {
+                cards.append(edit).append("pick')\">设置截止时间（北京时间）</button>");
+                if (!task.manual.isEmpty()) cards.append(edit).append("reset')\">取消手动时间</button>");
+                if (!task.completed && (task.undated() || task.notice || task.marked || !task.manual.isEmpty())) cards.append(edit).append("done')\">")
+                        .append(task.marked ? "取消本地完成" : "标记完成").append("</button>");
+            }
+            cards.append("<br>")
                     .append(TextUtils.isEmpty(task.details) ? "暂无平台详情" : escape(task.details))
-                    .append("<br><label>状态：<select onchange=\"state('").append(key).append("',this.value)\"><option")
+                    ;
+            if (!task.manual.isEmpty() && !task.due.isEmpty()) cards.append("<br>平台截止 ").append(escape(task.due));
+            if (!task.completed && !task.ignored && !task.marked && !task.undated() && !task.notice && task.manual.isEmpty()) cards.append("<br><label>状态：<select onchange=\"state('").append(key).append("',this.value)\"><option")
                     .append(task.completed ? "" : " selected").append(">未完成</option><option")
                     .append(task.completed ? " selected" : "").append(">已完成</option></select></label>"
-                    + "<br><textarea rows='3' style='width:100%;margin-top:10px' placeholder='编辑任务备注' oninput=\"note('").append(key).append("',this.value)\"></textarea><br>紧急程度："
+                    );
+            cards.append("<br><textarea rows='3' style='width:100%;margin-top:10px' placeholder='编辑任务备注' oninput=\"note('").append(key).append("',this.value)\"></textarea><br>紧急程度："
                     + "<div class='levels'><button class='level red' onclick=\"urgency(event,'").append(key).append("','red')\"></button>"
                     + "<button class='level yellow' onclick=\"urgency(event,'").append(key).append("','yellow')\"></button>"
                     + "<button class='level green' onclick=\"urgency(event,'").append(key).append("','green')\"></button>"
                     + "<button class='level blue' onclick=\"urgency(event,'").append(key).append("','blue')\"></button></div></div></details>");
         }
+        boolean confirm = "undated".equals(state);
+        if (!wroteTitle && ("ignored".equals(state) || confirm)) return;
+        if (confirm) cards.insert(0, "<p class='meta'>请核对任务原文。设置截止时间后才会进入日历和提醒，也可以标记完成或忽略。</p>");
         html.append("<details class='tree task-category' open><summary><h3>").append(escape(title))
+                .append(confirm || "ignored".equals(state) ? "（" + cardCount + "）" : "")
                 .append("</h3></summary><section class='taskgroup' data-state='")
                 .append(state).append("' data-kind='").append(kind).append("'");
         if (platformFilter != null) html.append(" data-platform='")
@@ -2421,7 +2849,7 @@ public final class MainActivity extends Activity {
                 html.append("</summary><div class='detail'>平台：").append(escape(course.platform));
                 if (!TextUtils.isEmpty(course.term)) html.append("<br>学期/时间：")
                         .append(escape(course.term));
-                if (!TextUtils.isEmpty(course.url)) html.append("<br><br><a href='")
+                if (course.url != null && course.url.startsWith("https://")) html.append("<br><br><a href='")
                         .append(escape(course.url)).append("'>打开课程详情</a>");
                 if (!TextUtils.isEmpty(course.remoteId)
                         && course.remoteId.matches("[0-9]+")) {
@@ -2443,20 +2871,21 @@ public final class MainActivity extends Activity {
         JSONObject agenda = new JSONObject();
         JSONObject savedPriorities = new JSONObject();
         if (result != null) for (RadarSync.Task task : result.tasks) {
-            if (task.due.length() >= 10) {
-                String day = task.due.substring(0, 10);
+            if (!task.ignored && task.effectiveDue().length() >= 10) {
+                String day = task.effectiveDue().substring(0, 10);
+                if (!day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) continue;
                 taskDays.add(day);
                 JSONArray items = agenda.optJSONArray(day);
                 if (items == null) { items = new JSONArray(); try { agenda.put(day, items); } catch (Exception ignored) { } }
                 JSONObject item = new JSONObject();
-                String key = digest(task.course + "|" + task.title + "|" + task.due)
+                String key = digest(task.localKey)
                         .substring(0, 12);
                 String savedPriority = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
                         .getString("task_priority_" + accountNamespace + "_" + key, "");
                 if (!savedPriority.isEmpty()) try { savedPriorities.put(key, savedPriority); }
                 catch (Exception ignored) { }
                 try { item.put("title", task.title); item.put("course", task.course);
-                    item.put("time", task.due); item.put("key", key); items.put(item); }
+                    item.put("time", task.effectiveDue()); item.put("key", key); items.put(item); }
                 catch (Exception ignored) { }
             }
         }
@@ -2468,11 +2897,15 @@ public final class MainActivity extends Activity {
         html.append("<div class='monthbar'><button onclick='move(-1)'>‹</button><b id='month'></b><button onclick='goToday()'>今天</button><button onclick='move(1)'>›</button></div>"
                 + "<div class='week'><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div><div class='grid' id='grid'></div><div id='agenda'></div>"
                 + "<script>const tasks=new Set(").append(dates).append("),items=")
-                .append(agenda.toString()).append(",savedPriorities=")
-                .append(savedPriorities.toString()).append(",ns='a:")
+                .append(agenda.toString().replace("<","\\u003c")).append(",savedPriorities=")
+                .append(savedPriorities.toString().replace("<","\\u003c")).append(",ns='a:")
                 .append(escape(accountNamespace)).append(":',rank={red:0,yellow:1,green:2,blue:3},monthEl=document.getElementById('month'),gridEl=document.getElementById('grid'),agendaEl=document.getElementById('agenda');let view=new Date();view.setDate(1);let now=new Date(),selected=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');"
-                + "function priority(x){return savedPriorities[x.key]||localStorage.getItem(ns+'urgency:'+x.key)||'blue'}function dayPriority(k){let a=items[k]||[],p='blue';a.forEach(x=>{let q=priority(x);if(rank[q]<rank[p])p=q});return p}"
-                + "function showAgenda(k,scroll){let a=[...(items[k]||[])].sort((x,y)=>rank[priority(x)]-rank[priority(y)]);agendaEl.innerHTML='<h2>'+k+' 日程</h2>'+(a.length?a.map(x=>`<div class=\"card p-${priority(x)}\"><b>${x.title}</b><div class=meta>${x.course} · ${x.time}</div></div>`).join(''):'<div class=empty>当天没有任务</div>');if(scroll)agendaEl.scrollIntoView({behavior:'smooth'})}"
+                + "function priority(x){let p=savedPriorities[x.key]||localStorage.getItem(ns+'urgency:'+x.key);return Object.prototype.hasOwnProperty.call(rank,p)?p:'blue'}function dayPriority(k){let a=items[k]||[],p='blue';a.forEach(x=>{let q=priority(x);if(rank[q]<rank[p])p=q});return p}"
+                + "function showAgenda(k,scroll){let a=[...(items[k]||[])].sort((x,y)=>rank[priority(x)]-rank[priority(y)]);agendaEl.textContent='';"
+                + "function add(parent,tag,cls,text){let el=document.createElement(tag);el.className=cls;el.textContent=text;parent.appendChild(el);return el}"
+                + "add(agendaEl,'h2','',k+' 日程');if(!a.length)add(agendaEl,'div','empty','当天没有任务');"
+                + "for(let x of a){let card=add(agendaEl,'div','card p-'+priority(x),'');add(card,'b','',x.title);add(card,'div','meta',x.course+' · '+x.time)}"
+                + "if(scroll)agendaEl.scrollIntoView({behavior:'smooth'})}"
                 + "function openDay(el,k){selected=k;document.querySelectorAll('.day').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');showAgenda(k,true)}"
                 + "function render(){let y=view.getFullYear(),m=view.getMonth(),n=new Date(y,m+1,0).getDate(),blank=(new Date(y,m,1).getDay()+6)%7;monthEl.textContent=y+'年 '+(m+1)+'月';gridEl.innerHTML='<span></span>'.repeat(blank);for(let d=1;d<=n;d++){let key=y+'-'+String(m+1).padStart(2,'0')+'-'+String(d).padStart(2,'0'),today=now.getFullYear()==y&&now.getMonth()==m&&now.getDate()==d;gridEl.innerHTML+=`<div class='day ${today?'today':''} ${key===selected?'selected':''}' onclick=\"openDay(this,'${key}')\">${d}${tasks.has(key)?'<i class=\"dot '+dayPriority(key)+'\"></i>':''}</div>`}}function move(n){view.setMonth(view.getMonth()+n);agendaEl.innerHTML='';render()}function goToday(){now=new Date();view=new Date(now.getFullYear(),now.getMonth(),1);selected=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');render();showAgenda(selected,false)}render();showAgenda(selected,false);</script>");
         return html.append("</body></html>").toString();
@@ -2487,22 +2920,14 @@ public final class MainActivity extends Activity {
         java.text.SimpleDateFormat format = new java.text.SimpleDateFormat(
                 "yyyy-MM-dd HH:mm", Locale.CHINA);
         html.append("<div class='meta' style='margin:-15px 2px 18px'>数据更新于 ")
-                .append(format.format(new java.util.Date(result.savedAt))).append("</div>");
+                .append(format.format(new java.util.Date(result.savedAt)))
+                .append(result.mode.isEmpty() ? "" : " · " + escape(result.mode)).append("</div>");
     }
 
     private static String escape(String value) {
         if (value == null) return "";
         return value.replace("&", "&amp;").replace("<", "&lt;")
                 .replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;");
-    }
-
-    private String sanitizedPageUrl() {
-        String current = webView.getUrl();
-        if (current == null) {
-            return "";
-        }
-        Uri uri = Uri.parse(current);
-        return uri.buildUpon().clearQuery().fragment(null).build().toString();
     }
 
     @Override
@@ -2519,8 +2944,6 @@ public final class MainActivity extends Activity {
             leaveMaterialCenter();
         } else if (currentPlatform != null || authBar.getVisibility() == View.VISIBLE) {
             leaveAuthentication();
-        } else if (webView.canGoBack()) {
-            webView.goBack();
         } else {
             super.onBackPressed();
         }
@@ -2528,18 +2951,18 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        authGeneration++;
+        dismissAuthWait();
         executor.shutdownNow();
         webView.destroy();
+        loginKey = null;
         super.onDestroy();
     }
 
-    private static final class Validation {
-        final int status;
-        final boolean ok;
-
-        Validation(int status, boolean ok) {
-            this.status = status;
-            this.ok = ok;
+    private void forgetDay(String key) {
+        getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit().remove("verified_" + key).apply();
+        if (vault.contains(key)) {
+            unverifiedSessions.add(key);
         }
     }
 }
