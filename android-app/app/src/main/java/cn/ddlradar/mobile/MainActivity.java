@@ -133,7 +133,7 @@ public final class MainActivity extends Activity {
                 }).show();
     }
 
-    void authorize(String title, java.util.function.Consumer<javax.crypto.SecretKey> action) {
+    private void authorize(String title, java.util.function.Consumer<javax.crypto.SecretKey> action) {
         if (checkingPassword || cookieRestoreInProgress) { tip("正在处理登录状态，请稍候"); return; }
         if (!protectedMode()) action.accept(null);
         else passwordDialog(title,0,action);
@@ -344,14 +344,6 @@ public final class MainActivity extends Activity {
         statusText = findViewById(R.id.statusText);
         confirmButton = findViewById(R.id.confirmButton);
         syncButton = findViewById(R.id.syncButton);
-        SyncProbe.attach(this, syncButton, executor, () -> {
-            if (cookieRestoreInProgress || authenticationSaveInProgress
-                    || (syncFuture != null && !syncFuture.isDone())) return null;
-            String account = activeAccount;
-            int generation = authGeneration;
-            return new SyncProbe.Context(() -> savedCdc(account), lastResult, DESKTOP_USER_AGENT,
-                    () -> account.equals(activeAccount) && generation == authGeneration);
-        });
         authConfirmButton = findViewById(R.id.authConfirmButton);
         authStatusText = findViewById(R.id.authStatusText);
         authBar = findViewById(R.id.authBar);
@@ -1666,7 +1658,6 @@ public final class MainActivity extends Activity {
                 accountResults.put(syncAccount, result);
             }
             if (usableResult) {
-                SyncProbe.baseline(previous, result);
                 saveResultCache(syncAccount, result);
             }
             final boolean hasUsableResult = usableResult;
@@ -1721,7 +1712,7 @@ public final class MainActivity extends Activity {
                 }
             });
         };
-        syncFuture = executor.submit(vault.scoped(access,SyncProbe.wrap(syncWork, automatic)));
+        syncFuture = executor.submit(vault.scoped(access,syncWork));
         return true;
     }
 
@@ -1835,10 +1826,6 @@ public final class MainActivity extends Activity {
             showTasks();
             return;
         }
-    }
-
-    Runnable debugOperation(javax.crypto.SecretKey access,Runnable work) {
-        return vault.scoped(access,work);
     }
 
     private final class LocalStateBridge {
@@ -2460,7 +2447,6 @@ public final class MainActivity extends Activity {
             }
             root.put("courses", courses).put("tasks", tasks);
             root.put("sync_mode", result.mode);
-            SyncProbe.save(result, root);
             vault.put("tasks_" + accountId(account), root.toString());
             getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE).edit()
                     .remove("result_cache_" + accountId(account)).apply();
@@ -2485,7 +2471,6 @@ public final class MainActivity extends Activity {
             RadarSync.Result result = new RadarSync.Result();
             result.savedAt = root.optLong("saved_at");
             result.mode = root.optString("sync_mode", "");
-            SyncProbe.restore(result, root);
             result.catalogDay = root.optString("catalog_day");
             result.selectedTerm = root.optString("catalog_term");
             result.termOption = root.optString("term_option");

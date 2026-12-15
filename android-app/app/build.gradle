@@ -6,7 +6,7 @@ android {
     namespace "cn.ddlradar.mobile"
     compileSdk 35
 
-    def releaseStoreFile = System.getenv("DDL_RADAR_KEYSTORE_FILE")
+    def releaseStoreFile = project.hasProperty("unsignedBuild") ? null : System.getenv("DDL_RADAR_KEYSTORE_FILE")
     def releaseStorePassword = System.getenv("DDL_RADAR_KEYSTORE_PASSWORD")
     def releaseKeyAlias = System.getenv("DDL_RADAR_KEY_ALIAS") ?: "ddl-radar"
     def releaseKeyPassword = System.getenv("DDL_RADAR_KEY_PASSWORD") ?: releaseStorePassword
@@ -26,15 +26,11 @@ android {
         applicationId "cn.ddlradar.mobile"
         minSdk 26
         targetSdk 35
-        versionCode 7
+        versionCode 8
         versionName "1.0.6"
     }
 
     buildTypes {
-        debug {
-            applicationIdSuffix ".debug"
-            versionNameSuffix "-debug"
-        }
         release {
             if (releaseStoreFile && releaseStorePassword && releaseKeyPassword) {
                 signingConfig signingConfigs.release
@@ -50,11 +46,17 @@ android {
     }
 }
 
+androidComponents {
+    beforeVariants(selector().all()) { variant ->
+        variant.enable = variant.buildType == "release"
+    }
+}
+
 gradle.taskGraph.whenReady { graph ->
     def requestsSignedRelease = graph.allTasks.any {
         it.name in ["assembleRelease", "bundleRelease", "packageRelease"]
     }
-    if (requestsSignedRelease && (!System.getenv("DDL_RADAR_KEYSTORE_FILE")
+    if (requestsSignedRelease && !project.hasProperty("unsignedBuild") && (!System.getenv("DDL_RADAR_KEYSTORE_FILE")
             || !System.getenv("DDL_RADAR_KEYSTORE_PASSWORD")
             || !System.getenv("DDL_RADAR_KEY_PASSWORD"))) {
         throw new GradleException(

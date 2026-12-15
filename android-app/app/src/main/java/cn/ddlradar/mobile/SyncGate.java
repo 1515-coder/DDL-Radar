@@ -91,35 +91,18 @@ final class SyncGate {
     }
     <T> T execute(String host, long end, Call<T> call) throws Exception {
         for (int n = 0; ; n++) {
-            long queued = SyncProbe.clock();
-            try {
-                enter(host, end);
-            } catch (Exception blocked) {
-                SyncProbe.waited(queued, true);
-                throw blocked;
-            }
-            SyncProbe.waited(queued, false);
+            enter(host, end);
             Attempt attempt = new Attempt();
-            long started = SyncProbe.clock();
-            boolean ok = false;
             try {
                 attempt.timeout = (int) Math.max(1, Math.min(12000, end - now()));
-                T result = call.run(attempt);
-                ok = true;
-                return result;
+                return call.run(attempt);
             } catch (Exception e) {
                 if (n > 0 || attempt.retryAfter > 0 ||
                         (!(e instanceof SocketTimeoutException) && attempt.status < 500)) throw e;
             } finally {
                 finish(host, attempt.status, attempt.retryAfter, now());
-                SyncProbe.attempt(started, attempt.status, ok, n > 0);
             }
-            long retry = SyncProbe.clock();
-            try {
-                Thread.sleep(Math.min(1000, Math.max(0, end - now())));
-            } finally {
-                SyncProbe.backoff(retry);
-            }
+            Thread.sleep(Math.min(1000, Math.max(0, end - now())));
         }
     }
 }

@@ -38,6 +38,8 @@ Android 版在开发过程中使用了 **OpenAI Codex** 辅助进行代码草拟
 
 ## Android 1.0.6 更新
 
+构建号 8 已清理内部调试代码，使用原签名，可覆盖安装构建号 7。
+
 - 支持新版延河待办和消息聚合。轻点同步快速更新，长按同步完整检查课程。
 - 可为截止时间不明确的任务设置时间、标记完成或忽略。同步后会提示截止时间变更。
 - 新增可选同步密码。开启后暂停启动自动同步，历史任务和日历仍可直接查看。
@@ -107,16 +109,14 @@ MOOC 使用桌面网页模式，以便正常操作验证码并获取课程接口
 
 ## 从源码构建
 
-要求 Android Studio、Android SDK 35 和 JDK 17。在 `android-app` 目录执行：
+使用 Android SDK 35 和 JDK 17，在 `android-app` 目录执行以下命令即可检查源码并生成未签名的 APK。首次构建需要下载 Gradle 和依赖。
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-.\gradlew.bat assembleDebug lintDebug --offline
+.\gradlew.bat assembleRelease lintRelease -PunsignedBuild
 ```
 
-调试 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
-
-构建 Release：
+未签名的 APK 仅供构建验证。生成可安装的正式包时，使用自己的签名证书并通过环境变量传入凭据。
 
 ```powershell
 $env:DDL_RADAR_KEYSTORE_FILE = "D:\path\to\ddl-radar-release.jks"

@@ -75,8 +75,6 @@ final class RadarSync {
         boolean deep = !full && !TaskDelta.today().equals(previous.fullDay);
         String mode = full ? "完整" : deep ? "深度" : "快速";
         progress.accept(mode + "同步 · 正在读取课程和待办");
-        SyncProbe.mode(full);
-        if (deep) SyncProbe.deep();
         long end = SyncGate.now() + (full ? 180000 : deep ? 90000 : 30000);
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
         Future<JSONArray> feed = TextUtils.isEmpty(zhiyuanCookie) ? null :
@@ -124,7 +122,6 @@ final class RadarSync {
                         cached = home.reuse(previous, legacy, messages);
                     }
                     final Result fast = cached == null ? catalog(home, cdc, userAgent) : cached;
-                    SyncProbe.catalog(cached != null, full && feed != null);
                     fast.catalogDay = cached == null ? TaskDelta.today() : previous.catalogDay;
                     fast.catalogReused = cached != null;
                     fast.catalogSession = sessionKey;
@@ -183,7 +180,6 @@ final class RadarSync {
                     combined.attemptedPlatforms.addAll(part.attemptedPlatforms);
                     if (part.successfulPlatforms.contains("CDC")) combined.copyCatalog(part);
                     if (part.hasTasks()) {
-                        combined.fullScan = part.fullScan;
                         combined.weekDay = part.weekDay;
                         combined.head.addAll(part.head);
                         combined.messagesOk = part.messagesOk;
@@ -441,7 +437,6 @@ final class RadarSync {
                                       String userAgent, String body) throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException("同步已取消");
         URL url = new URL(address);
-        SyncProbe.endpoint(url.getPath());
         Long limit = deadline.get();
         return SyncGate.INSTANCE.execute(url.getHost(), limit == null ? SyncGate.now() + 30000 : limit,
                 attempt -> send(method, address, cookie, userAgent, body, attempt));
@@ -767,7 +762,7 @@ final class RadarSync {
         }
         if (complete && !visited.isEmpty()) {
             result.fullDay = TaskDelta.today();
-            if (full) { result.weekDay = result.fullDay; result.fullScan = true; }
+            if (full) result.weekDay = result.fullDay;
         }
         // 403 is expected for courses that do not publish a particular activity type.
         // The global todo feed remains valid, so do not present this as an import failure.
@@ -799,7 +794,7 @@ final class RadarSync {
         String selectedTerm = "";
         long savedAt;
         String mode = "";
-        boolean fullScan, moocRecovered;
+        boolean moocRecovered;
         String fullDay = "", weekDay = "";
         boolean messagesOk, unseenCourse, catalogReused;
         final Set<String> head = new HashSet<>(), targets = new HashSet<>();
