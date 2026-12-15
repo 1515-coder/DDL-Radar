@@ -2686,23 +2686,16 @@ public final class MainActivity extends Activity {
         StringBuilder cards = new StringBuilder();
         for (RadarSync.Task task : tasks) {
             if (platformFilter != null && !platformFilter.equals(task.platform)) continue;
-            if (task.ignored != "ignored".equals(state)) continue;
-            boolean isOverdue = task.effectiveDue().length() >= 10 && task.effectiveDue().substring(0, 10).compareTo(today) < 0;
-            boolean isAssignment = task.type.contains("作业");
-            boolean typeMatches = "all".equals(kind) || ("assignment".equals(kind) == isAssignment);
-            boolean stateMatches = task.ignored ? true : "completed".equals(state) ? task.done()
-                    : "overdue".equals(state) ? (!task.done() && isOverdue)
-                    : "undated".equals(state) ? !task.done() && task.effectiveDue().isEmpty()
-                    : (!task.done() && !isOverdue && !task.effectiveDue().isEmpty());
-            if (!stateMatches || !typeMatches) continue;
+            if (!state.equals(task.group(today))) continue;
+            if (!"all".equals(kind) && !kind.equals(task.kind())) continue;
             cardCount++;
             wroteTitle = true;
             String key = digest(task.localKey).substring(0, 12);
             cards.append("<details class='card' data-key='").append(key)
-                    .append("' data-priority='blue' data-kind='").append(isAssignment ? "assignment" : "test")
+                    .append("' data-priority='blue' data-kind='").append(task.kind())
                     .append("' data-platform='").append(escape(task.platform))
                     .append("' data-undated='").append(task.effectiveDue().isEmpty())
-                    .append("' data-overdue='").append(isOverdue).append("'><summary><span class='tag'>")
+                    .append("' data-overdue='").append(task.overdue(today)).append("'><summary><span class='tag'>")
                     .append(escape(task.type)).append("</span> ").append(escape(task.title))
                     .append("<div class='meta'>").append(escape(task.course));
             if (!TextUtils.isEmpty(task.effectiveDue())) cards.append(" · 截止 ").append(escape(task.effectiveDue()));
@@ -2851,6 +2844,15 @@ public final class MainActivity extends Activity {
         return html.append("</body></html>").toString();
     }
 
+    private String calendarAgendaScript() {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                getResources().openRawResource(R.raw.calendar_agenda), StandardCharsets.UTF_8))) {
+            return reader.lines().collect(java.util.stream.Collectors.joining("\n"));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("无法读取日历脚本", e);
+        }
+    }
+
     private String renderCalendar(RadarSync.Result result, String accountNamespace) {
         Set<String> taskDays = new java.util.HashSet<>();
         JSONObject agenda = new JSONObject();
@@ -2884,14 +2886,9 @@ public final class MainActivity extends Activity {
                 + "<script>const tasks=new Set(").append(dates).append("),items=")
                 .append(agenda.toString().replace("<","\\u003c")).append(",savedPriorities=")
                 .append(savedPriorities.toString().replace("<","\\u003c")).append(",ns='a:")
-                .append(escape(accountNamespace)).append(":',rank={red:0,yellow:1,green:2,blue:3},monthEl=document.getElementById('month'),gridEl=document.getElementById('grid'),agendaEl=document.getElementById('agenda');let view=new Date();view.setDate(1);let now=new Date(),selected=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');"
-                + "function priority(x){let p=savedPriorities[x.key]||localStorage.getItem(ns+'urgency:'+x.key);return Object.prototype.hasOwnProperty.call(rank,p)?p:'blue'}function dayPriority(k){let a=items[k]||[],p='blue';a.forEach(x=>{let q=priority(x);if(rank[q]<rank[p])p=q});return p}"
-                + "function showAgenda(k,scroll){let a=[...(items[k]||[])].sort((x,y)=>rank[priority(x)]-rank[priority(y)]);agendaEl.textContent='';"
-                + "function add(parent,tag,cls,text){let el=document.createElement(tag);el.className=cls;el.textContent=text;parent.appendChild(el);return el}"
-                + "add(agendaEl,'h2','',k+' 日程');if(!a.length)add(agendaEl,'div','empty','当天没有任务');"
-                + "for(let x of a){let card=add(agendaEl,'div','card p-'+priority(x),'');add(card,'b','',x.title);add(card,'div','meta',x.course+' · '+x.time)}"
-                + "if(scroll)agendaEl.scrollIntoView({behavior:'smooth'})}"
-                + "function openDay(el,k){selected=k;document.querySelectorAll('.day').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');showAgenda(k,true)}"
+                .append(escape(accountNamespace)).append(":',rank={red:0,yellow:1,green:2,blue:3},monthEl=document.getElementById('month'),gridEl=document.getElementById('grid'),agendaEl=document.getElementById('agenda');let view=new Date();view.setDate(1);let now=new Date(),selected=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');")
+                .append(calendarAgendaScript())
+                .append("function openDay(el,k){selected=k;document.querySelectorAll('.day').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');showAgenda(k,true)}"
                 + "function render(){let y=view.getFullYear(),m=view.getMonth(),n=new Date(y,m+1,0).getDate(),blank=(new Date(y,m,1).getDay()+6)%7;monthEl.textContent=y+'年 '+(m+1)+'月';gridEl.innerHTML='<span></span>'.repeat(blank);for(let d=1;d<=n;d++){let key=y+'-'+String(m+1).padStart(2,'0')+'-'+String(d).padStart(2,'0'),today=now.getFullYear()==y&&now.getMonth()==m&&now.getDate()==d;gridEl.innerHTML+=`<div class='day ${today?'today':''} ${key===selected?'selected':''}' onclick=\"openDay(this,'${key}')\">${d}${tasks.has(key)?'<i class=\"dot '+dayPriority(key)+'\"></i>':''}</div>`}}function move(n){view.setMonth(view.getMonth()+n);agendaEl.innerHTML='';render()}function goToday(){now=new Date();view=new Date(now.getFullYear(),now.getMonth(),1);selected=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');render();showAgenda(selected,false)}render();showAgenda(selected,false);</script>");
         return html.append("</body></html>").toString();
     }

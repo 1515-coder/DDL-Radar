@@ -116,6 +116,8 @@ $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
 .\gradlew.bat assembleRelease lintRelease -PunsignedBuild
 ```
 
+离线回归用例需要 Node.js 20 或更高版本。在同一目录执行 `.\gradlew.bat check -PunsignedBuild`，会运行启用断言的 JVM 测试、日历脚本测试和 Android Lint。测试不需要平台账号或签名密钥。
+
 未签名的 APK 仅供构建验证。生成可安装的正式包时，使用自己的签名证书并通过环境变量传入凭据。
 
 ```powershell
