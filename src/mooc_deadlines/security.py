@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import sys
 from ctypes import wintypes
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,6 +27,10 @@ def _blob(data: bytes) -> tuple[DataBlob, Any]:
 
 
 def dpapi_protect(data: bytes, entropy: bytes | None = None) -> bytes:
+    if sys.platform == "darwin":
+        from .mac_security import protect
+
+        return protect(data, entropy)
     source, source_buffer = _blob(data)
     entropy_blob, entropy_buffer = _blob(entropy) if entropy else (None, None)
     output = DataBlob()
@@ -43,6 +48,10 @@ def dpapi_protect(data: bytes, entropy: bytes | None = None) -> bytes:
 
 
 def dpapi_unprotect(data: bytes, entropy: bytes | None = None) -> bytes:
+    if sys.platform == "darwin":
+        from .mac_security import unprotect
+
+        return unprotect(data, entropy)
     source, source_buffer = _blob(data)
     entropy_blob, entropy_buffer = _blob(entropy) if entropy else (None, None)
     output = DataBlob()

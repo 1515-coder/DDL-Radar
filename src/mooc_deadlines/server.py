@@ -113,6 +113,13 @@ def _worker_environment(master_key: bytes | None) -> dict[str, str] | None:
     return environment
 
 
+def open_directory(target: Path) -> None:
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/open", str(target)], check=True)
+    else:
+        os.startfile(target)  # type: ignore[attr-defined]
+
+
 def _launch_worker(
     account: LocalAccount,
     force_login: bool = False,
@@ -133,7 +140,10 @@ def _launch_worker(
     for extra in extras or []:
         command.extend(("--extra", extra))
     write_status("starting", "正在启动独立采集进程…")
-    creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    creation_flags = (
+        0 if sys.platform == "darwin"
+        else subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    )
     _worker_process = subprocess.Popen(
         command,
         cwd=PROJECT_ROOT,
@@ -162,7 +172,10 @@ def _launch_material_worker(
     if scan_only:
         command.append("--scan-only")
     write_material_status("starting", "正在准备课程资料…")
-    creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    creation_flags = (
+        0 if sys.platform == "darwin"
+        else subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    )
     environment = _worker_environment(master_key) or os.environ.copy()
     if reference_ids is not None:
         environment["DDL_RADAR_MATERIAL_IDS"] = json.dumps(reference_ids)
@@ -383,7 +396,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if not target.is_dir() or downloads_root not in target.parents:
                 self._send_json({"error": "下载目录无效"}, HTTPStatus.BAD_REQUEST)
                 return
-            os.startfile(target)  # type: ignore[attr-defined]
+            open_directory(target)
             self._send_json({"path": str(target)})
             return
 

@@ -4,6 +4,7 @@ import argparse
 import base64
 import json
 import os
+import sys
 import time
 from typing import Any
 
@@ -45,6 +46,8 @@ def write_status(state: str, message: str, **details: Any) -> None:
 def wait_for_login_confirmation(stage: str, message: str) -> None:
     """Pause authentication until the user confirms it in the desktop UI."""
     LOGIN_CONFIRM_FILE.unlink(missing_ok=True)
+    if sys.platform == "darwin":
+        message = message.replace("Edge", "Chrome")
     write_status("login", message, login_stage=stage, requires_confirmation=True)
     while True:
         try:
