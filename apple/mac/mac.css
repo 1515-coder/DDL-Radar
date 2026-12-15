@@ -1,0 +1,42 @@
+:root { font-family:-apple-system,"PingFang SC",sans-serif; --accent:#087963; --muted:#5e7084; --paper:#f3f6f9 }
+body { background:var(--paper) }
+[hidden] {display:none!important}
+button, input {font-family:inherit}
+.topbar {height:66px;padding-inline:30px;background:#10273c;box-shadow:none}
+main {padding:26px 30px}
+.overview {grid-template-columns:1fr auto;gap:18px;align-items:center}
+.stats,.course-panel,.tasks-panel {box-shadow:0 3px 10px #19345205;border-radius:16px}
+.stats article {min-width:112px;padding:12px 20px}
+.stats span {font-size:1.55rem}
+.workspace {grid-template-columns:clamp(256px,23vw,310px) minmax(0,1fr)}
+.task-toolbar h2 {white-space:nowrap;align-self:center}
+.tasks-panel {padding:21px}
+.filter,.view-button {padding:6px 10px}
+.course-list {min-width:0}
+.calendar-day {min-height:86px}
+@media(max-width:1130px){.task-toolbar {align-items:start;flex-direction:column;gap:12px}.toolbar-groups{justify-content:start}}
+.account-gate {background:radial-gradient(ellipse at 20% 18%,#d8eee9,transparent 58%),linear-gradient(140deg,#eef4f6,#d9e3ee)}
+.account-card {width:810px;min-height:422px;padding:54px 44px 48px 376px;box-shadow:0 22px 72px #13395424,0 4px 18px #142f4212;border:0;isolation:isolate}
+.account-card:before {content:"";position:absolute;inset:0 auto 0 0;width:328px;min-height:100%;background:radial-gradient(ellipse at 15% 40%,#135462,transparent 78%),#0c2036;z-index:-1}
+.account-icon {position:absolute;left:0;top:0;width:328px;height:100%;background:none;border-radius:0;color:white;padding:39px 33px;font-size:23px;font-weight:650;letter-spacing:-.5px}
+.account-icon img {width:40px;height:40px;vertical-align:middle;border-radius:11px;margin-right:10px}
+.account-icon:after {content:"";position:absolute;width:440px;height:440px;left:-68px;bottom:-115px;background:radial-gradient(circle at 50% 50%,white 0 7px,transparent 8px),radial-gradient(circle at 73% 26%,#68f5c4 0 6px,#68f5c431 7px 14px,transparent 15px),radial-gradient(circle at 33% 31%,#60d7bd 0 4px,transparent 5px),radial-gradient(circle at 87% 57%,#95fbd7 0 4px,transparent 5px),repeating-radial-gradient(circle,transparent 0 40px,#83eed439 41px,transparent 42px),conic-gradient(transparent 0deg,#55e5bd52 43deg,#77f8cd 44deg,transparent 45deg);border-radius:50%;mask-image:radial-gradient(#000 50%,transparent 71%)}
+.account-card>.eyebrow {display:none}
+.account-card h2 {font-size:25px}
+.account-note {margin:10px 0 25px}
+.new-account {border:0;padding:0}
+.new-account>label {font-size:14px}
+#securityUnlock>div {display:contents}
+#securityUnlock:not([hidden]) {display:flex;flex-direction:column}
+#masterPassword {width:100%;background:#f7f9fb}
+#unlockButton {order:5;margin-top:26px;font-weight:600}
+.new-account button:hover {background:#066c59}
+.remember-picker {margin-top:19px;display:grid;grid-template-columns:repeat(3,1fr)}
+.remember-picker legend {margin-bottom:7px}
+.remember-picker label {border-radius:9px;justify-content:center;padding:9px}
+.remember-picker input {flex:0 0 auto}
+.saved-accounts .empty {display:none}
+.saved-accounts {max-height:150px;overflow:auto}
+.account-card:has(#accountStatus:not([hidden])) {padding-top:38px;padding-bottom:28px}
+.account-status {overflow-wrap:anywhere}
+.account-card:has(#confirmLoginButton:not([hidden])) #confirmLoginButton {margin-top:14px}

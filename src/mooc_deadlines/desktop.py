@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ from .server import (
     _read_material_status,
     _read_status,
     dashboard_data,
+    open_directory,
 )
 from .worker import LOGIN_CONFIRM_FILE
 
@@ -163,7 +163,7 @@ class DesktopApi:
                 downloads_root = (self.root / "downloads").resolve()
                 if not target.is_dir() or downloads_root not in target.parents:
                     return self._error("下载目录无效", 400)
-                os.startfile(target)  # type: ignore[attr-defined]
+                open_directory(target)
                 return self._ok({"path": str(target)})
             return self._error("接口不存在", 404)
         except KeyError:

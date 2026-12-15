@@ -1,0 +1,5 @@
+playwright>=1.51,<2
+pywebview>=5,<7
+pyinstaller>=6.12,<7
+cryptography>=44
+pyobjc-framework-Security>=11

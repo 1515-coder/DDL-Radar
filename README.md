@@ -2,7 +2,7 @@
 
 > 本地优先的课程与截止日期聚合工具。项目开发使用了 AI 辅助；应用运行时不调用 AI，课程、登录状态和本地数据不会发送给 AI 服务。
 
-DDL Radar 用于汇总本人有权访问的在线课程、作业、测验、考试和问卷，并提供待办、日历、课程筛选及本地多账户管理。目前提供 Windows 桌面版和 Android 版。
+DDL Radar 用于汇总本人有权访问的在线课程、作业、测验、考试和问卷，并提供待办、日历、课程筛选及本地多账户管理。Windows 和 Android 可下载发行版；macOS 和 iOS 提供源码构建。
 
 ## 版本与平台
 
@@ -20,6 +20,7 @@ DDL Radar 用于汇总本人有权访问的在线课程、作业、测验、考�
 
 - Windows 版：从 GitHub Releases 下载 `DDL-Radar-Windows-1.0.5.exe`，或从源码通过 PyInstaller 构建 `MOOC-DDL.exe`。
 - Android 版：详细说明见 [`android-app/README.md`](android-app/README.md)。最新版本为 [1.0.6](https://github.com/1515-coder/DDL-Radar/releases/tag/v1.0.6)。
+- Apple 平台：[macOS 与 iOS 构建说明](apple/README.md)。macOS 使用 Chrome；iOS 17 及以上可在 Xcode 中运行，真机需自行签名。
 
 ## Android 1.0.6 更新
 

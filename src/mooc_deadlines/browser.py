@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import re
+import sys
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -52,7 +53,7 @@ def _launch_context(
     return playwright.chromium.launch_persistent_context(
         user_data_dir=profile_dir,
         headless=headless,
-        channel="msedge",
+        channel="chrome" if sys.platform == "darwin" else "msedge",
         locale="zh-CN",
         timezone_id="Asia/Shanghai",
         extra_http_headers=DEFAULT_HEADERS,

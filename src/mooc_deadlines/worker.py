@@ -4,6 +4,7 @@ import argparse
 import base64
 import json
 import os
+import sys
 import time
 from typing import Any
 
@@ -45,6 +46,8 @@ def write_status(state: str, message: str, **details: Any) -> None:
 def wait_for_login_confirmation(stage: str, message: str) -> None:
     """Pause authentication until the user confirms it in the desktop UI."""
     LOGIN_CONFIRM_FILE.unlink(missing_ok=True)
+    if sys.platform == "darwin":
+        message = message.replace("Edge", "Chrome")
     write_status("login", message, login_stage=stage, requires_confirmation=True)
     while True:
         try:
@@ -171,6 +174,9 @@ def run(
                 account, profile_dir, artifacts_dir, messages, force_login, extras or set()
             )
 
+        if sys.platform == "darwin" and not messages:
+            # MOOC reported its terminal error before returning without a result.
+            return
         write_status("complete", "数据已更新：" + "；".join(messages))
     except Exception as exc:  # noqa: BLE001 - 独立进程必须把错误写回前端
         write_status("error", friendly_error(exc))
@@ -247,6 +253,8 @@ def _run_sources(
                 message += f"，{failed_count} 个课程接口无权限"
             messages.append(message)
         except PermissionError as exc:
+            if sys.platform == "darwin" and not messages:
+                raise
             messages.append(str(exc))
 
 
