@@ -1,7 +1,5 @@
 package cn.ddlradar.mobile;
 
-import android.text.TextUtils;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -35,6 +33,11 @@ final class RadarSync {
     static final String ZHIYUAN_ROOT = "https://zy-eclass.bit.edu.cn";
 
     private RadarSync() {}
+
+    private static boolean isEmpty(String value) {
+        return value == null || value.isEmpty();
+    }
+
     private static final ThreadLocal<java.util.function.Consumer<String>> stage = new ThreadLocal<>();
     private static final ThreadLocal<Long> deadline = new ThreadLocal<>();
 
@@ -71,13 +74,13 @@ final class RadarSync {
                       String zhiyuanCookie, CdcSession cdc, String userAgent, String yanheAgent,
                       Result previous, boolean force, String alternateCookie, String alternateCsrf,
                       java.util.function.Consumer<String> progress) {
-        boolean full = force || previous == null || (!TextUtils.isEmpty(zhiyuanCookie) && TaskDelta.weekDue(previous.weekDay));
+        boolean full = force || previous == null || (!isEmpty(zhiyuanCookie) && TaskDelta.weekDue(previous.weekDay));
         boolean deep = !full && !TaskDelta.today().equals(previous.fullDay);
         String mode = full ? "完整" : deep ? "深度" : "快速";
         progress.accept(mode + "同步 · 正在读取课程和待办");
         long end = SyncGate.now() + (full ? 180000 : deep ? 90000 : 30000);
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
-        Future<JSONArray> feed = TextUtils.isEmpty(zhiyuanCookie) ? null :
+        Future<JSONArray> feed = isEmpty(zhiyuanCookie) ? null :
                 submit(pool, end - 1500, () -> todos(zhiyuanCookie, userAgent));
         Result combined = new Result();
         combined.mode = mode;
@@ -85,8 +88,8 @@ final class RadarSync {
         jobs.add(() -> {
             deadline.set(end - 1500);
             Result first = mooc(moocCookie, moocCsrf, userAgent);
-            if (!first.invalidPlatforms.contains("MOOC") || TextUtils.isEmpty(alternateCookie)
-                    || TextUtils.isEmpty(alternateCsrf) || SyncGate.now() >= end-1500) return first;
+            if (!first.invalidPlatforms.contains("MOOC") || isEmpty(alternateCookie)
+                    || isEmpty(alternateCsrf) || SyncGate.now() >= end-1500) return first;
             progress.accept(mode + "同步 · 正在重新验证 MOOC");
             Result retry = mooc(alternateCookie, alternateCsrf, userAgent);
             if (!retry.successfulPlatforms.contains("MOOC")) return first;
@@ -205,8 +208,8 @@ final class RadarSync {
 
     private static Result mooc(String moocCookie, String moocCsrf, String userAgent) {
         Result result = new Result();
-        if (!TextUtils.isEmpty(moocCookie)) result.attemptedPlatforms.add("MOOC");
-        if (!TextUtils.isEmpty(moocCookie) && !TextUtils.isEmpty(moocCsrf)) {
+        if (!isEmpty(moocCookie)) result.attemptedPlatforms.add("MOOC");
+        if (!isEmpty(moocCookie) && !isEmpty(moocCsrf)) {
             try {
                 Set<Long> terms = new HashSet<>();
                 for (int page = 1; page <= 20; page++) {
@@ -263,7 +266,7 @@ final class RadarSync {
                 if (isAuthenticationFailure(error)) result.invalidPlatforms.add("MOOC");
                 result.errors.add("MOOC：" + concise(error));
             }
-        } else if (!TextUtils.isEmpty(moocCookie)) {
+        } else if (!isEmpty(moocCookie)) {
             result.invalidPlatforms.add("MOOC");
             result.errors.add("MOOC：请打开一次 MOOC 课程页后再同步");
         }
@@ -346,7 +349,7 @@ final class RadarSync {
     private static Result yanhe(String yanheCookie, String zhiyuanCookie, String userAgent,
                                 String yanheAgent, Result previous, boolean force, Future<JSONArray> feed) {
         Result result = new Result();
-        if (!TextUtils.isEmpty(yanheCookie)) {
+        if (!isEmpty(yanheCookie)) {
             result.attemptedPlatforms.add("YANHE");
             try {
                 int page = 1;
@@ -368,7 +371,7 @@ final class RadarSync {
                         } catch (Exception ignored) { }
                         result.courses.add(new Course("延河课堂", raw.optString("Title", "未命名课程"),
                                 raw.optString("TermName"), raw.optString("KkxyName"), 0,
-                                TextUtils.isEmpty(zhiyuanId) ? ""
+                                isEmpty(zhiyuanId) ? ""
                                         : ZHIYUAN_ROOT + "/course/" + zhiyuanId + "/content",
                                 zhiyuanId));
                     }
@@ -392,7 +395,7 @@ final class RadarSync {
 
     private static void loadLegacyTasks(Result result, String zhiyuanCookie, String userAgent,
                                         Result previous, boolean force, Future<JSONArray> feed) {
-        if (!TextUtils.isEmpty(zhiyuanCookie)) {
+        if (!isEmpty(zhiyuanCookie)) {
             result.attemptedPlatforms.add("ZHIYUAN");
             try {
                 JSONArray todos = await(feed);
@@ -652,7 +655,7 @@ final class RadarSync {
             return error.getClass().getSimpleName();
         if (message != null && message.matches("(?is).*(https?://|cookie|token|csrf|authorization|bearer |[?&]\\w+=).*"))
             return "请求失败，请检查网络或重新认证";
-        return TextUtils.isEmpty(message) ? error.getClass().getSimpleName()
+        return isEmpty(message) ? error.getClass().getSimpleName()
                 : message.replace("AUTH_REQUIRED ", "");
     }
 
@@ -674,13 +677,13 @@ final class RadarSync {
         String expectedTerm = expectedTerm(today);
         String newestTerm = "";
         for (Course course : result.courses) {
-            if (!TextUtils.isEmpty(course.remoteId) && course.term.compareTo(newestTerm) > 0) {
+            if (!isEmpty(course.remoteId) && course.term.compareTo(newestTerm) > 0) {
                 newestTerm = course.term;
             }
         }
         boolean expectedExists = false;
         for (Course course : result.courses) {
-            if (expectedTerm.equals(course.term) && !TextUtils.isEmpty(course.remoteId)) {
+            if (expectedTerm.equals(course.term) && !isEmpty(course.remoteId)) {
                 expectedExists = true;
                 break;
             }
@@ -693,7 +696,7 @@ final class RadarSync {
         boolean complete = true;
         outer:
         for (Course course : result.courses) {
-            if (TextUtils.isEmpty(course.remoteId) || !course.term.equals(selectedTerm)) continue;
+            if (isEmpty(course.remoteId) || !course.term.equals(selectedTerm)) continue;
             if (!visited.add(course.remoteId)) continue;
             boolean all = full || !result.checked.containsKey(course.remoteId)
                     || (daily && !result.messagesOk);
@@ -823,6 +826,21 @@ final class RadarSync {
         String manual = "";
         String effectiveDue() { return manual.isEmpty() ? due : manual; }
         boolean undated() { return effectiveDue().isEmpty(); }
+
+        boolean overdue(String today) {
+            String date = effectiveDue();
+            return date.length() >= 10 && date.substring(0, 10).compareTo(today) < 0;
+        }
+
+        String group(String today) {
+            if (ignored) return "ignored";
+            if (done()) return "completed";
+            if (undated()) return "undated";
+            return overdue(today) ? "overdue" : "pending";
+        }
+
+        String kind() { return type.contains("作业") ? "assignment" : "test"; }
+
         final boolean completed;
         Task(String platform, String course, String title, String type, String due,
              boolean completed, String details, String courseId, String id) {

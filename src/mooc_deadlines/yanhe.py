@@ -86,21 +86,26 @@ def discover_courses(context: BrowserContext, per_page: int = 50) -> list[dict[s
     except (TypeError, ValueError) as exc:
         raise PermissionError("延河课堂课程接口未返回有效数据，请重新认证") from exc
     total = int(first.get("total") or 0)
-    raw_courses = list(first.get("data") or [])
+    raw_courses = first.get("data")
+    if not isinstance(raw_courses, list):
+        raise TypeError("延河课程列表格式异常")
     actual_page_size = int(first.get("per-page") or len(raw_courses) or per_page)
     for page_number in range(2, max(1, math.ceil(total / actual_page_size)) + 1):
         response = context.request.get(
             AITA_COURSES_API, params={"nowpage": page_number, "per-page": per_page}
         )
-        if response.ok:
-            try:
-                raw_courses.extend(
-                    _aita_result(_json_object(response, "延河课程接口")).get("data") or []
-                )
-            except (PermissionError, TypeError, ValueError):
-                continue
-    courses = [normalize_course(item) for item in raw_courses if isinstance(item, dict)]
+        if not response.ok:
+            raise RuntimeError(f"延河课程第 {page_number} 页读取失败")
+        page = _aita_result(_json_object(response, "延河课程接口")).get("data")
+        if not isinstance(page, list):
+            raise TypeError("延河课程列表格式异常")
+        raw_courses.extend(page)
+    if not all(isinstance(item, dict) and item.get("Id") for item in raw_courses):
+        raise ValueError("延河课程数据不完整")
+    courses = [normalize_course(item) for item in raw_courses]
     courses = list({course["course_id"]: course for course in courses}.values())
+    if len(courses) < total:
+        raise ValueError("延河课程分页数据不完整")
     expected_term = current_term_name()
     available_terms = {course.get("term") for course in courses if course.get("term")}
     active_term = expected_term if expected_term in available_terms else max(available_terms, default=None)
@@ -233,6 +238,7 @@ def extract_deadlines(
             result = {
                 "course_id": course_id,
                 "endpoint": endpoint,
+                "task_type": task_type,
                 "status": response.status,
                 "ok": response.ok,
                 "items": 0,
@@ -249,8 +255,9 @@ def extract_deadlines(
                 if report is not None:
                     report.append(result)
                 continue
-            raw_items = payload.get(collection, [])
-            if not isinstance(raw_items, list):
+            raw_items = payload.get(collection)
+            if not isinstance(raw_items, list) or not all(isinstance(i, dict) for i in raw_items):
+                result.update(ok=False, error="invalid-collection")
                 raw_items = []
             result["items"] = len(raw_items)
             if report is not None:
@@ -367,8 +374,9 @@ def extract_announcements(
             if report is not None:
                 report.append(entry)
             continue
-        raw_items = payload.get("bulletins", []) if isinstance(payload, dict) else []
-        if not isinstance(raw_items, list):
+        raw_items = payload.get("bulletins") if isinstance(payload, dict) else None
+        if not isinstance(raw_items, list) or not all(isinstance(i, dict) for i in raw_items):
+            entry.update(ok=False, error="invalid-collection")
             raw_items = []
         entry["items"] = len(raw_items)
         if report is not None:

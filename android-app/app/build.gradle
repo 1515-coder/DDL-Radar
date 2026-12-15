@@ -40,6 +40,15 @@ android {
         }
     }
 
+    sourceSets {
+        test.java {
+            srcDir("../checks")
+            exclude("ProbeChecks.java", "NotificationChecks.java")
+        }
+    }
+
+    testOptions.unitTests.all { enableAssertions = true }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -65,3 +74,15 @@ gradle.taskGraph.whenReady { graph ->
         )
     }
 }
+
+dependencies {
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.json:json:20240303"
+}
+
+def calendarCheck = tasks.register("calendarCheck", Exec) {
+    workingDir rootDir
+    commandLine "node", "--test", "checks/calendar.test.js"
+}
+
+tasks.named("check") { dependsOn(calendarCheck) }

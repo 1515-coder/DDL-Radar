@@ -130,9 +130,10 @@ def open_secure_profile(profile_dir: Path, master_key: bytes | None) -> Iterator
         if target.exists():
             payload = dpapi_unprotect(target.read_bytes(), master_key)
             _extract_archive(payload, runtime)
-        yield runtime
-    finally:
+        # Only a fully restored profile can replace the last good archive.
         try:
-            _seal_directory(runtime, target, master_key)
+            yield runtime
         finally:
-            shutil.rmtree(runtime, ignore_errors=True)
+            _seal_directory(runtime, target, master_key)
+    finally:
+        shutil.rmtree(runtime, ignore_errors=True)

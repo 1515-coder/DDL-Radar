@@ -16,6 +16,7 @@ from .browser import _launch_context
 from .paths import project_root
 from .secure_profile import open_secure_profile
 from .security import MasterPassword
+from .snapshots import load_snapshot
 
 PROJECT_ROOT = project_root()
 STATUS_FILE = PROJECT_ROOT / ".data" / "material-status.json"
@@ -34,14 +35,10 @@ def write_status(state: str, message: str, **extra: Any) -> None:
 
 
 def _latest_courses(root: Path) -> list[dict[str, Any]]:
-    candidates = sorted(
-        (path / "courses.json" for path in root.glob("yanhe-extract-*") if (path / "courses.json").exists()),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not candidates:
+    snapshot = load_snapshot(root, "yanhe")
+    if snapshot.courses_updated_at is None:
         raise FileNotFoundError("请先刷新延河课堂数据，再下载课程资料")
-    return json.loads(candidates[0].read_text(encoding="utf-8"))
+    return snapshot.courses
 
 
 def _safe_name(value: str, fallback: str) -> str:

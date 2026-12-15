@@ -131,6 +131,7 @@ main { padding: 30px clamp(20px, 5vw, 72px) 64px; }
 .content-item small { display: -webkit-box; margin-top: 5px; overflow: hidden; color: var(--muted); font-size: .74rem; line-height: 1.55; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .content-item em { flex: 0 0 auto; color: var(--accent); font-size: .72rem; font-style: normal; }
 .refresh-status { margin-bottom: 16px; padding: 12px 14px; border-radius: 10px; color: #05684d; background: var(--accent-soft); font-size: .86rem; }
+.refresh-status.partial { color: #8a4b08; background: #fff3db; }
 .failure-notice { width: min(520px, calc(100% - 32px)); padding: 28px; border: 0; border-radius: 20px; color: var(--ink); background: white; box-shadow: 0 28px 90px rgba(8,24,44,.3); }
 .failure-notice[open] { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 17px; }
 .failure-notice::backdrop { background: rgba(8,24,44,.58); backdrop-filter: blur(4px); }

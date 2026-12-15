@@ -128,7 +128,7 @@ DDL Radar **没有运行时 AI 功能**，不会调用 OpenAI API，也不会将
 
 - `.data/accounts.dat`：本地账号注册表，不包含平台明文密码。
 - `.data/accounts/<账号ID>/browser-profile`：两个平台的浏览器登录状态。
-- `.data/accounts/<账号ID>/artifacts`：课程、任务、公告及栏目提取结果。
+- `.data/accounts/<账号ID>/artifacts`：课程、任务、公告及栏目提取结果。桌面端按平台分别保存 `current.json` 和上一份有效快照 `previous.json`；旧目录无需手工迁移。
 - `downloads/`：下载的课程资料。
 - `exports/`：导出的表格或 JSON。
 
@@ -149,7 +149,7 @@ DDL Radar **没有运行时 AI 功能**，不会调用 OpenAI API，也不会将
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[desktop,dev]"
 .\.venv\Scripts\python.exe launcher.py desktop
 ```
 
@@ -162,11 +162,14 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m ruff check src tests launcher.py
 ```
 
+Windows 上的测试使用系统 DPAPI；其他系统只在测试中使用内存替身，可验证归档恢复和刷新流程，不能替代 Windows 加密验证。Android 检查见 [Android 构建说明](android-app/README.md#从源码构建)。
+
 ## 在 PyCharm 环境中打包
 
 项目使用 PyInstaller 和 `mooc-ddl.spec` 生成单文件 Windows 程序。确认 PyCharm 使用项目 `.venv` 后，在 PyCharm Terminal 中执行：
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[desktop,build]"
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean mooc-ddl.spec
 ```
 

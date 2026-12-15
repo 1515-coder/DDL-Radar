@@ -1,15 +1,12 @@
-import importlib.util
-from pathlib import Path
+from unittest.mock import Mock
 
-MODULE_PATH = Path(__file__).parents[1] / "tools" / "extract_yanhe.py"
-SPEC = importlib.util.spec_from_file_location("extract_yanhe", MODULE_PATH)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+import pytest
+
+from mooc_deadlines.yanhe import discover_courses, normalize_course
 
 
 def test_normalize_course_uses_current_api_identifiers() -> None:
-    course = MODULE.normalize_course(
+    course = normalize_course(
         {
             "Id": 115414,
             "Title": "示例课程",
@@ -22,13 +19,24 @@ def test_normalize_course_uses_current_api_identifiers() -> None:
     assert course["course_id"] == "115414"
     assert course["zhiyuan_id"] == "23380"
     assert course["course_code"] == "2026-CODE"
-    assert course["task_count"] == 8
+    assert course["total_lessons"] == 8
 
 
 def test_normalize_course_accepts_missing_course_code() -> None:
-    course = MODULE.normalize_course(
+    course = normalize_course(
         {"Id": 116322, "Title": "实验课", "zhiyuan_id": "23492", "information": "{}"}
     )
 
     assert course["zhiyuan_id"] == "23492"
     assert course["course_code"] is None
+
+
+def test_discovery_rejects_incomplete_course_pages():
+    first = {"data": [{"Id": 1}], "total": 2, "per-page": 1}
+    context = Mock()
+    context.request.get.side_effect = [
+        Mock(ok=True, json=lambda: {"params": {"result": first}}),
+        Mock(ok=False),
+    ]
+    with pytest.raises(RuntimeError, match="第 2 页"):
+        discover_courses(context)

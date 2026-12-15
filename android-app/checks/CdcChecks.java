@@ -1,5 +1,6 @@
 package cn.ddlradar.mobile;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -48,10 +49,10 @@ public final class CdcChecks {
         TaskDelta.combineSources(joined.tasks);
         assert joined.tasks.size()==1 && joined.tasks.get(0).due.equals(dated.due) && joined.tasks.get(0).completed;
         if (args.length == 2) {
-            String home = Files.readString(Path.of(args[0]));
+            String home = new String(Files.readAllBytes(Path.of(args[0])), StandardCharsets.UTF_8);
             for (String sample : new String[]{home, home.replace("semestersOption", "missing")}) {
                 CdcData parsed = CdcData.home(sample);
-                assert parsed.page(1, new JSONObject(Files.readString(Path.of(args[1]))));
+                assert parsed.page(1, new JSONObject(new String(Files.readAllBytes(Path.of(args[1])), StandardCharsets.UTF_8)));
                 RadarSync.Result result = parsed.result(today);
                 assert result.courses.size() == 65 && result.tasks.size() == 5;
                 assert result.courses.stream().filter(c -> c.term.equals(result.selectedTerm)).count() == 31;

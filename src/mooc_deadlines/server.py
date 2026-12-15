@@ -18,6 +18,7 @@ from .exports import export_csv, export_json, export_xlsx
 from .materials import STATUS_FILE as MATERIAL_STATUS_FILE
 from .materials import write_status as write_material_status
 from .paths import project_root, resource_root
+from .snapshots import load_snapshot
 from .worker import LOGIN_CONFIRM_FILE, STATUS_FILE, write_status
 
 PROJECT_ROOT = project_root()
@@ -29,62 +30,18 @@ _worker_process: subprocess.Popen[bytes] | None = None
 _material_process: subprocess.Popen[bytes] | None = None
 
 
-def _latest_file(root: Path, directory_prefix: str, filename: str) -> Path | None:
-    if not root.exists():
-        return None
-    candidates = sorted(
-        (
-            path / filename
-            for path in root.glob(f"{directory_prefix}-*")
-            if (path / filename).exists()
-        ),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    return candidates[0] if candidates else None
-
-
-def _read_json(path: Path | None) -> list[dict[str, Any]]:
-    if path is None:
-        return []
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    return payload if isinstance(payload, list) else []
-
-
 def dashboard_data(account: LocalAccount) -> dict[str, Any]:
     root = _account_store.artifacts_path(account)
-    courses_path = _latest_file(root, "course-discovery", "courses.json")
-    deadlines_path = _latest_file(root, "deadline-probe", "deadlines.json")
-    yanhe_courses_path = _latest_file(root, "yanhe-extract", "courses.json")
-    yanhe_deadlines_path = _latest_file(root, "yanhe-extract", "deadlines.json")
-    announcements_path = _latest_file(root, "yanhe-extract", "announcements.json")
-    course_content_path = _latest_file(root, "yanhe-extract", "course-content.json")
-    mooc_courses = _read_json(courses_path) if "mooc" in account.sources else []
-    mooc_deadlines = _read_json(deadlines_path) if "mooc" in account.sources else []
-    yanhe_courses = _read_json(yanhe_courses_path) if "yanhe" in account.sources else []
-    yanhe_deadlines = _read_json(yanhe_deadlines_path) if "yanhe" in account.sources else []
-    announcements = _read_json(announcements_path) if "yanhe" in account.sources else []
-    course_content = _read_json(course_content_path) if "yanhe" in account.sources else []
-    courses = mooc_courses + yanhe_courses
-    deadlines = mooc_deadlines + yanhe_deadlines
-    course_paths = []
-    deadline_paths = []
-    if "mooc" in account.sources:
-        course_paths.append(courses_path)
-        deadline_paths.append(deadlines_path)
-    if "yanhe" in account.sources:
-        course_paths.append(yanhe_courses_path)
-        deadline_paths.append(yanhe_deadlines_path)
-    course_times = [path.stat().st_mtime for path in course_paths if path is not None]
-    deadline_times = [path.stat().st_mtime for path in deadline_paths if path is not None]
+    snapshots = [
+        load_snapshot(root, source) for source in ("mooc", "yanhe") if source in account.sources
+    ]
+    course_times = [s.courses_updated_at for s in snapshots if s.courses_updated_at is not None]
+    deadline_times = [s.deadlines_updated_at for s in snapshots if s.deadlines_updated_at is not None]
     return {
-        "courses": courses,
-        "deadlines": deadlines,
-        "announcements": announcements,
-        "course_content": course_content,
+        "courses": [row for s in snapshots for row in s.courses],
+        "deadlines": [row for s in snapshots for row in s.deadlines],
+        "announcements": [row for s in snapshots for row in s.announcements],
+        "course_content": [row for s in snapshots for row in s.course_content],
         "sources": {
             "courses_updated_at": max(course_times, default=None),
             "deadlines_updated_at": max(deadline_times, default=None),
@@ -93,7 +50,7 @@ def dashboard_data(account: LocalAccount) -> dict[str, Any]:
     }
 
 
-def _read_status() -> dict[str, str]:
+def _read_status() -> dict[str, Any]:
     if not STATUS_FILE.exists():
         return {"state": "idle", "message": ""}
     return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
